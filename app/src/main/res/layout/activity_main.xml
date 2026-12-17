@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/bg_solid"
+    android:baselineAligned="false"
+    android:orientation="horizontal">
+
+    <LinearLayout
+        android:id="@+id/help_pane"
+        android:layout_width="84dp"
+        android:layout_height="match_parent"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:paddingTop="22dp"
+        android:paddingBottom="22dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <View
+                android:layout_width="3dp"
+                android:layout_height="20dp"
+                android:layout_marginStart="8dp"
+                android:background="@color/section" />
+
+            <ImageView
+                android:id="@+id/open_overlay"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_icon_focus"
+                android:clickable="true"
+                android:contentDescription="@string/open_overlay"
+                android:focusable="true"
+                android:focusableInTouchMode="true"
+                android:nextFocusRight="@id/mic_button"
+                android:nextFocusDown="@id/grant_overlay"
+                android:padding="12dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_panel"
+                android:tint="@color/icon_on_focus" />
+        </LinearLayout>
+
+        <ImageView
+            android:id="@+id/grant_overlay"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_icon_focus"
+            android:clickable="true"
+            android:contentDescription="@string/grant_overlay"
+            android:focusable="true"
+            android:focusableInTouchMode="true"
+            android:nextFocusUp="@id/open_overlay"
+            android:nextFocusRight="@id/mic_button"
+            android:nextFocusDown="@id/grant_mic"
+            android:padding="12dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_layers"
+            android:tint="@color/icon_on_focus" />
+
+        <ImageView
+            android:id="@+id/grant_mic"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_icon_focus"
+            android:clickable="true"
+            android:contentDescription="@string/grant_mic"
+            android:focusable="true"
+            android:focusableInTouchMode="true"
+            android:nextFocusUp="@id/grant_overlay"
+            android:nextFocusRight="@id/mic_button"
+            android:nextFocusDown="@id/open_settings"
+            android:padding="12dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_mic"
+            android:tint="@color/icon_on_focus" />
+
+        <ImageView
+            android:id="@+id/open_settings"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_icon_focus"
+            android:clickable="true"
+            android:contentDescription="@string/settings"
+            android:focusable="true"
+            android:focusableInTouchMode="true"
+            android:nextFocusUp="@id/grant_mic"
+            android:nextFocusRight="@id/mic_button"
+            android:padding="12dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_gear"
+            android:tint="@color/icon_on_focus" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/help_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingStart="28dp"
+            android:paddingTop="14dp"
+            android:paddingEnd="28dp"
+            android:textColor="@color/text_muted"
+            android:textSize="14sp" />
+
+        <include
+            android:id="@+id/panel"
+            layout="@layout/view_chat_panel"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+    </LinearLayout>
+</LinearLayout>

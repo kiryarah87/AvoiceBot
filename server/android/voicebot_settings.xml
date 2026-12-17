@@ -1,0 +1,6 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <string name="transport">http</string>
+    <string name="http_base_url">http://127.0.0.1:8787</string>
+    <string name="http_token"></string>
+</map>

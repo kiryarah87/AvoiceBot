@@ -1,0 +1,25 @@
+.gradle/
+build/
+local.properties
+keystore.properties
+keystore/
+*.jks
+*.keystore
+*.iml
+.idea/
+.DS_Store
+captures/
+*.apk
+*.ap_
+*.aab
+.cxx/
+*.log
+
+# Backend: the dex and the TMDB key stay off the tree.
+# vbsearch.dex is a release asset; tmdb_key lives only on the box.
+*.dex
+*.b64
+__pycache__/
+*.py[cod]
+tmdb_key
+server/search/out-control/

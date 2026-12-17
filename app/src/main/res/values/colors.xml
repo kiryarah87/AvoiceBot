@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_solid">#FF0C0E12</color>
+    <color name="bg_scrim">#D90A0C10</color>
+    <color name="text_primary">#FFF4F1EA</color>
+    <color name="text_secondary">#FFB7B3B0</color>
+    <color name="text_muted">#FF8E8A86</color>
+    <color name="section">#FFF0454A</color>
+    <color name="focus">#FFFFFFFF</color>
+    <color name="ink">#FF16181D</color>
+    <color name="ink_muted">#FF5C6168</color>
+    <color name="poster_fallback">#FF1A1C22</color>
+</resources>

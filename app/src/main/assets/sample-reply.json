@@ -1,0 +1,27 @@
+{
+  "id": "sample-results",
+  "status": "done",
+  "text": "Пример ответа voiceBot: ролик и фильм. Выберите карточку пультом.",
+  "cards": [
+    {
+      "type": "youtube",
+      "title": "Big Buck Bunny — трейлер",
+      "subtitle": "Blender · 10:34",
+      "imageUrl": "https://i.ytimg.com/vi/aqz-KE-bpKQ/hqdefault.jpg",
+      "openUrl": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+      "videoId": "aqz-KE-bpKQ"
+    },
+    {
+      "type": "film",
+      "title": "Прибытие",
+      "subtitle": "2016 · фантастика",
+      "openUrl": "https://example.com/films/arrival"
+    },
+    {
+      "type": "generic",
+      "title": "Страница о полёте",
+      "subtitle": "Справка",
+      "openUrl": "https://example.com/space"
+    }
+  ]
+}
