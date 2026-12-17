@@ -3,6 +3,7 @@ package dev.voicebot.tv.library
 import dev.voicebot.tv.player.PlayerCommand
 import dev.voicebot.tv.player.PlayerCommands
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -77,6 +78,40 @@ class LibraryCommandTest {
             if (got == expected) null else "$phrase expected=$expected got=$got"
         }
         assertEquals(emptyList<String>(), missed)
+    }
+
+    @Test
+    fun wishlistHearingVariants() {
+        assertEquals(
+            LibraryCommand.Add("книга эллая"),
+            LibraryCommands.parse("Добавь фильм Книга эллая виш-лист"),
+        )
+        assertEquals(
+            LibraryCommand.Add("книгу илая"),
+            LibraryCommands.parse("добавь в вишлист Книгу Илая"),
+        )
+        assertEquals(
+            LibraryCommand.Add("книгу илая"),
+            LibraryCommands.parse("добавь в список Книгу Илая"),
+        )
+        assertEquals(LibraryCommand.Show, LibraryCommands.parse("какое у меня сейчас вишнист"))
+        assertEquals(LibraryCommand.Remove("дюну"), LibraryCommands.parse("убери дюну из виш листа"))
+        assertEquals(LibraryCommand.Add("дюну"), LibraryCommands.parse("добавь Дюну в wish list"))
+        assertEquals(LibraryCommand.Add("дюну"), LibraryCommands.parse("добавь Дюну в wishlist"))
+        assertEquals(LibraryCommand.Show, LibraryCommands.parse("какой у меня вишлис"))
+        assertEquals("добавь дюну в вишлист", LibraryCommands.normalize("добавь Дюну в виш-лист"))
+        assertEquals("какое у меня сейчас вишлист", LibraryCommands.normalize("какое у меня сейчас вишнист"))
+    }
+
+    @Test
+    fun aBrokenListPhraseStaysOnTheDevice() {
+        assertNull(LibraryCommands.parse("добавь в вишлист"))
+        assertTrue(LibraryCommands.unparsedList("добавь в вишлист"))
+        assertTrue(LibraryCommands.unparsedList("покажи мой любимый вишлист"))
+        assertFalse(LibraryCommands.unparsedList("Добавь фильм Книга эллая виш-лист"))
+        assertFalse(LibraryCommands.unparsedList("что посмотреть с женой, чтобы не скучно"))
+        assertFalse(LibraryCommands.unparsedList("найди фильм Список Шиндлера"))
+        assertFalse(LibraryCommands.unparsedList("открой лампу"))
     }
 
     @Test

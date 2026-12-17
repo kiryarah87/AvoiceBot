@@ -11,12 +11,16 @@ bridge.LOG = "/tmp/voicebot-bridge-test.log"
 bridge.CONF_DIR = "/tmp/voicebot-test-conf"
 FENCE = "\u0060" * 3
 TODAY = datetime.date.today()
+# mock titles carry every genre the mood rules use, so existing tests keep their cards; genre tests override this
+# (without thriller 53 / horror 27 / crime 80, which a plain comedy request now excludes)
+ALL_GENRES = [35, 10749, 10751, 16, 18, 878, 28, 9648, 10759, 10765, 10768]
 CUTOFF = TODAY.replace(year=TODAY.year - 3).isoformat()
 
 
 def movie(i, title=None, year=2019, q="WEB-DL", **kw):
     m = {"id": i, "title": title or "Фильм %d" % i, "release_date": "%d-05-01" % year, "vote_average": 7.2,
-         "poster_path": "/p%d.jpg" % i, "release_quality": q}
+         "poster_path": "/p%d.jpg" % i, "release_quality": q,
+         "genre_ids": list(ALL_GENRES)}
     m.update(kw)
     return m
 
@@ -179,8 +183,9 @@ class TestMoodRoute(Base):
         self.assertEqual(p["primary_release_date.lte"], "2000-12-31")
 
     def test_filters_quality_poster_and_context(self):
-        self.fake.discover = [movie(1), movie(2, q="CAMRip"), movie(3, poster_path=None), movie(4), movie(5)] + \
-            [movie(i) for i in range(6, 14)]
+        horror = {"genre_ids": [27, 53]}
+        self.fake.discover = [movie(1, **horror), movie(2, q="CAMRip", **horror), movie(3, poster_path=None, **horror),
+                              movie(4, **horror), movie(5, **horror)] + [movie(i, **horror) for i in range(6, 14)]
         ctx = bridge.normalize_context({"watched": [{"tmdb_id": 1, "kind": "movie", "title": "Фильм 1"}],
                                         "watchlist": [{"tmdb_id": "5", "kind": "movie", "title": "Фильм 5"}]})
         _, cards = bridge.answer("страшное на ночь", ctx)
@@ -402,5 +407,187 @@ class TestContext(Base):
                                              "recent_titles": [{"tmdb_id": 3}]}), {1, 2})
 
 
+class TestMoodGenreEnforced(Base):
+    """1.2.1: a named genre must be in the TMDB genre_ids of every card, even if discover ignores with_genres."""
+
+    def mixed(self):
+        return [
+            movie(1, "Один дома", 1990, genre_ids=[35, 10751]),
+            movie(2, "Проект «Конец света»", 2026, genre_ids=[878, 12]),
+            movie(3, "Человек с мешком", 2026, genre_ids=[35]),
+            movie(4, "Паразиты", 2019, genre_ids=[35, 53, 18]),
+            movie(5, "Дюна", 2021, genre_ids=[878, 12]),
+            movie(6, "Гринч", 2018, genre_ids=[16, 35, 10751, 14]),
+            movie(7, "Интерстеллар", 2014, genre_ids=[12, 18, 878]),
+            movie(8, "Маска", 1994, genre_ids=[35, 14]),
+            movie(9, "Один дома 2", 1992, genre_ids=[35, 10751]),
+            movie(10, "Безумный Макс", 2015, genre_ids=[28, 12]),
+        ]
+
+    def test_comedy_request_all_cards_have_genre_35(self):
+        self.fake.discover = self.mixed()  # the fake ignores with_genres, like an unfiltered response
+        reply, cards = bridge.answer("посоветуй комедию на вечер")
+        self.assertEqual(reply, "Подобрал комедии:")
+        self.assertEqual([c["title"] for c in cards],
+                         ["Один дома", "Человек с мешком", "Гринч", "Маска", "Один дома 2"])
+        by_title = {m["title"]: m for m in self.fake.discover}
+        for c in cards:
+            self.assertIn(35, by_title[c["title"]]["genre_ids"], c["title"])
+        self.assertEqual(self.agent_calls, [])
+
+    def test_discover_tops_up_from_next_page_after_dropping(self):
+        pages = {1: self.mixed()[:6], 2: self.mixed()[6:]}
+        orig = self.fake.__call__
+
+        def paged(path, timeout=10, **params):
+            if path.startswith("discover/"):
+                self.fake.calls.append((path, timeout, dict(params)))
+                return {"results": pages.get(params.get("page", 1), []), "total_pages": 2}
+            return orig(path, timeout, **params)
+        bridge.tmdb = paged
+        _, cards = bridge.answer("посоветуй комедию на вечер")
+        self.assertEqual([c["title"] for c in cards],
+                         ["Один дома", "Человек с мешком", "Гринч", "Маска", "Один дома 2"])
+        self.assertEqual([c[2].get("page") for c in self.fake.calls if c[0].startswith("discover/")], [1, 2])
+
+    def test_family_cartoon_requires_both_genres(self):
+        self.fake.discover = self.mixed()
+        _, cards = bridge.answer("подбери мультфильм для всей семьи")
+        self.assertEqual([c["title"] for c in cards], ["Гринч"])
+
+    def test_series_genre_uses_tv_ids(self):
+        self.fake.discover = [movie(1, "Тьма", genre_ids=[9648, 18]), movie(2, "Комедийный", genre_ids=[35]),
+                              movie(3, "Во все тяжкие", genre_ids=[18, 80])]
+        _, cards = bridge.answer("посоветуй мрачный сериал на вечер")
+        self.assertEqual([c["title"] for c in cards], ["Тьма", "Во все тяжкие"])
+
+    def test_missing_genre_ids_resolved_by_parallel_details(self):
+        items = self.mixed()
+        details = {}
+        for m in items:
+            details[m["id"]] = {"id": m["id"], "genres": [{"id": g} for g in m["genre_ids"]]}
+            del m["genre_ids"]
+        items.append(movie(11, "Без жанров", genre_ids=None))
+        del items[-1]["genre_ids"]
+        self.fake.discover = items
+        orig = self.fake.__call__
+
+        def with_details(path, timeout=10, **params):
+            if path.startswith("movie/") and path.count("/") == 1:
+                self.fake.calls.append((path, timeout, dict(params)))
+                return details.get(int(path.split("/")[1]), {"id": int(path.split("/")[1])})
+            return orig(path, timeout, **params)
+        bridge.tmdb = with_details
+        _, cards = bridge.answer("посоветуй комедию на вечер")
+        self.assertEqual([c["title"] for c in cards],
+                         ["Один дома", "Человек с мешком", "Гринч", "Маска", "Один дома 2"])
+        self.assertEqual(len([c for c in self.fake.calls if c[0].startswith("movie/")]), 11)
+
+    def test_like_with_genre_filters_recommendations(self):
+        self.fake.search[("movie", "один дома")] = [{"id": 771, "title": "Один дома"}]
+        self.fake.recs["movie/771/recommendations"] = [
+            movie(20, "Маска", genre_ids=[35]), movie(21, "Дюна", genre_ids=[878]), movie(22, "Один дома 2", genre_ids=[35, 10751])]
+        _, cards = bridge.answer("посоветуй комедию как Один дома")
+        self.assertEqual([c["title"] for c in cards], ["Маска", "Один дома 2"])
+
+    def test_agent_titles_checked_against_genre_and_topped_up(self):
+        # «комедия как X» where X is not found: falls through to discover today; exercise mood_agent directly
+        self.agent_out = json.dumps({"items": [
+            {"title": "Дюна", "year": 2021}, {"title": "Маска", "year": 1994}, {"title": "Интерстеллар", "year": 2014}],
+            "reply": "Вот:"}, ensure_ascii=False)
+        self.fake.search[("movie", "Дюна")] = [movie(21, "Дюна", 2021, genre_ids=[878])]
+        self.fake.search[("movie", "Маска")] = [movie(20, "Маска", 1994, genre_ids=[35, 14])]
+        self.fake.search[("movie", "Интерстеллар")] = [movie(22, "Интерстеллар", 2014, genre_ids=[878, 18])]
+        self.fake.discover = self.mixed()
+        p = bridge.extract_mood("посоветуй комедию на вечер")
+        reply, cards = bridge.mood_agent("посоветуй комедию на вечер", None, set(), p)
+        titles = [c["title"] for c in cards]
+        self.assertEqual(titles[0], "Маска")
+        # top-up adds the discover comedies; the mock «Маска» there has another id, real TMDB ids would dedupe
+        self.assertEqual(titles, ["Маска", "Один дома", "Человек с мешком", "Гринч", "Маска", "Один дома 2"])
+        for t in ("Проект «Конец света»", "Дюна", "Интерстеллар", "Безумный Макс"):
+            self.assertNotIn(t, titles)
+        self.assertEqual(reply, "Подобрал комедии:")
+        self.assertTrue(any(c[0].startswith("discover/") for c in self.fake.calls))
+
+    def test_plain_comedy_drops_thriller_horror_crime_keeps_family(self):
+        self.fake.discover = [
+            movie(1, "Паразиты", 2019, genre_ids=[35, 53, 18]),
+            movie(2, "Гринч", 2018, genre_ids=[16, 35, 10751, 14]),
+            movie(3, "Комедийный хоррор", genre_ids=[35, 27]),
+            movie(4, "Криминальная комедия", genre_ids=[35, 80]),
+            movie(5, "Один дома", 1990, genre_ids=[35, 10751]),
+            movie(6, "Дэдпул и Росомаха", 2024, genre_ids=[28, 35, 878]),
+        ]
+        reply, cards = bridge.answer("посоветуй комедию на вечер")
+        self.assertEqual(reply, "Подобрал комедии:")
+        self.assertEqual([c["title"] for c in cards], ["Гринч", "Один дома", "Дэдпул и Росомаха"])
+        _, p = self.discover_params()
+        self.assertEqual(p["with_genres"], "35")
+        self.assertEqual(p["without_genres"], "53,27,80")
+
+    def test_dark_comedy_request_keeps_thriller_comedy(self):
+        self.fake.discover = [movie(1, "Паразиты", 2019, genre_ids=[35, 53, 18])]
+        p = dict(bridge.extract_mood("посоветуй комедию на вечер"), genres=[35, 53])
+        self.assertEqual(bridge._comedy_exclude(p), ())
+        self.assertEqual([c["title"] for c in bridge.mood_discover(p, set())], ["Паразиты"])
+        self.assertNotIn("without_genres", self.discover_params()[1])
+
+    def test_non_comedy_mood_has_no_without_genres(self):
+        self.fake.discover = [movie(1, "Оно", genre_ids=[27])]
+        bridge.answer("страшное на ночь")
+        self.assertNotIn("without_genres", self.discover_params()[1])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestListIntentBackstop(Base):
+    """Watchlist phrases that slipped past the app must not reach the planner."""
+
+    WL = {"watchlist": [{"tmdb_id": 1, "kind": "movie", "title": "Книга Илая"},
+                        {"tmdb_id": 2, "kind": "movie", "title": "Дюна"}]}
+
+    def test_add_phrase_from_bug_report(self):
+        for ctx in (None, bridge.normalize_context(self.WL)):
+            reply, cards = bridge.answer("Добавь фильм Книга эллая виш-лист", ctx)
+            self.assertEqual(reply, "Не понял команду списка. Скажите: добавь <название> в список")
+            self.assertEqual(cards, [])
+        self.assertEqual(self.planner_calls + self.agent_calls + self.apps_calls, [])
+
+    def test_list_question_with_watchlist(self):
+        reply, cards = bridge.answer("какое у меня сейчас вишнист", bridge.normalize_context(self.WL))
+        self.assertEqual(reply, "В вашем списке: «Книга Илая», «Дюна».")
+        self.assertEqual(cards, [])
+        self.assertEqual(self.planner_calls, [])
+
+    def test_list_question_with_empty_watchlist(self):
+        for ctx in (None, bridge.normalize_context({"watchlist": []}), {"watchlist": []}):
+            reply, cards = bridge.answer("какое у меня сейчас вишнист", ctx)
+            self.assertEqual(reply, "Список пуст.")
+            self.assertEqual(cards, [])
+        self.assertEqual(self.planner_calls, [])
+
+    def test_list_variants_and_remove(self):
+        for p in ("добавь Дюну в виш лист", "добавь wishlist Дюну", "занеси Дюну в вотчлист",
+                  "добавь Дюну в список посмотреть позже", "добавь Дюну в вишлиста"):
+            with self.subTest(p=p):
+                self.assertEqual(bridge.list_intent(p), "add", p)
+        self.assertEqual(bridge.list_intent("убери Дюну из списка"), "remove")
+        reply, cards = bridge.answer("удали Дюну из вишлиста")
+        self.assertEqual(reply, bridge.LIST_CMD_HINT)
+        self.assertEqual(cards, [])
+        self.assertEqual(self.planner_calls, [])
+
+    def test_other_routes_not_captured(self):
+        for p in ("что посмотреть", "посоветуй комедию на вечер", "Матрица", "список лучших комедий 2026",
+                  "составь подборку лучших фильмов за этот год", "фильм где мужик застрял на марсе"):
+            with self.subTest(p=p):
+                self.assertIsNone(bridge.list_intent(p), p)
+
+    def test_planner_prompt_watchlist_rule(self):
+        self.assertIn("Никогда не пиши, что добавил", bridge.AGENT_PROMPT)
+        self.assertIn("context.watchlist", bridge.AGENT_PROMPT)
+        prompt = bridge.AGENT_PROMPT.format(today="2026-12-17", text="x", ctx=" context.watchlist: Дюна.")
+        self.assertIn("context.watchlist: Дюна.", prompt)

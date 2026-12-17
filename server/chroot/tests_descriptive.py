@@ -239,3 +239,48 @@ class TestHttpProgress(Base):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestOtherYear(Base):
+    def test_descriptive_drops_same_title_other_year(self):
+        AGENT_OUT["value"] = json.dumps({"kind": "film", "candidates": [
+            {"title_ru": "Марсианин", "title_orig": "The Martian", "year": 2015, "confidence": 0.95,
+             "youtube_query": ""}]}, ensure_ascii=False)
+        saved = bridge.apps_search, bridge.tmdb_lookup
+
+        def apps(query, apps=None, limit_per_app=6):
+            CALLS["apps"].append(query)
+            if query != "Марсианин":
+                return [], [], []
+            return ([{"type": "film", "title": "Марсианин", "subtitle": "Zona · 1965", "imageUrl": None, "openUrl": "z1965"},
+                     {"type": "film", "title": "Марсианин", "subtitle": "Seena · 2015 · Фильм", "imageUrl": "s.jpg", "openUrl": "s2015"},
+                     {"type": "film", "title": "Марсианин", "subtitle": "Zona · 2015", "imageUrl": "z.jpg", "openUrl": "z2015"},
+                     {"type": "film", "title": "Марсианин", "subtitle": "LazyMedia · ZONA", "imageUrl": "l.jpg", "openUrl": "l"}],
+                    [], ["Zona", "Seena"])
+
+        def tmdb(title, year=None, kind="movie"):
+            CALLS["tmdb"].append(title)
+            return {"type": "film", "title": "Марсианин", "subtitle": "2015 · ★ 7.8", "imageUrl": "p.jpg", "openUrl": "t"}
+        bridge.apps_search, bridge.tmdb_lookup = apps, tmdb
+        try:
+            reply, cards = bridge.answer("фильм где мужик застрял на марсе и выращивал картошку")
+        finally:
+            bridge.apps_search, bridge.tmdb_lookup = saved
+        self.assertIn("(2015)", reply)
+        self.assertEqual([c["openUrl"] for c in cards], ["s2015", "z2015", "l"])
+
+    def test_descriptive_keeps_cards_when_all_other_year(self):
+        AGENT_OUT["value"] = json.dumps({"kind": "film", "candidates": [
+            {"title_ru": "Марсианин", "title_orig": "The Martian", "year": 2015, "confidence": 0.95,
+             "youtube_query": ""}]}, ensure_ascii=False)
+        saved = bridge.apps_search
+
+        def apps(query, apps=None, limit_per_app=6):
+            return ([{"type": "film", "title": "Марсианин", "subtitle": "Zona · 1965", "imageUrl": None, "openUrl": "z1965"}],
+                    [], ["Zona"])
+        bridge.apps_search = apps
+        try:
+            reply, cards = bridge.answer("фильм где мужик застрял на марсе и выращивал картошку")
+        finally:
+            bridge.apps_search = saved
+        self.assertEqual([c["openUrl"] for c in cards], ["z1965"])

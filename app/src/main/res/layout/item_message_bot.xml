@@ -18,16 +18,16 @@
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
-        <ProgressBar
+        <TextView
             android:id="@+id/pending_spinner"
-            style="?android:attr/progressBarStyleSmall"
             android:layout_width="14dp"
             android:layout_height="14dp"
             android:layout_marginEnd="8dp"
-            android:alpha="0.7"
+            android:gravity="center"
             android:importantForAccessibility="no"
-            android:indeterminate="true"
-            android:indeterminateTint="@color/text_muted"
+            android:text="…"
+            android:textColor="@color/text_muted"
+            android:textSize="14sp"
             android:visibility="gone" />
 
         <TextView

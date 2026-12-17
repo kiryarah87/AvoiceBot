@@ -26,7 +26,7 @@ class VoicePolicyTest {
         val auto = RecognizerRoute.attempts("", onDeviceAvailable = true, knownIds = listOf(katniss, google))
         assertEquals(listOf(katniss, google, RecognizerRoute.ON_DEVICE), auto.map { it.id })
         assertEquals(listOf(0L, 300L, 1_000L), auto.map { it.delayBeforeMs })
-        assertTrue(auto[0].preferOffline)
+        assertFalse(auto[0].preferOffline)
         assertFalse(auto[1].preferOffline)
         assertTrue(auto[2].preferOffline)
 
@@ -40,21 +40,48 @@ class VoicePolicyTest {
     }
 
     @Test
-    fun networkFailuresAdvanceAndPermissionErrorsDoNot() {
-        assertTrue(RecognizerRoute.shouldAdvance(SpeechErrors.NETWORK))
-        assertTrue(RecognizerRoute.shouldAdvance(SpeechErrors.NETWORK_TIMEOUT))
-        assertTrue(RecognizerRoute.shouldAdvance(SpeechErrors.SERVER))
-        assertTrue(RecognizerRoute.shouldAdvance(SpeechErrors.SERVER_DISCONNECTED))
+    fun silenceStaysPutAndOnlyABrokenBindingHops() {
+        assertFalse(RecognizerRoute.shouldAdvance(SpeechErrors.NETWORK))
+        assertFalse(RecognizerRoute.shouldAdvance(SpeechErrors.NETWORK_TIMEOUT))
+        assertFalse(RecognizerRoute.shouldAdvance(SpeechErrors.SERVER))
+        assertFalse(RecognizerRoute.shouldAdvance(SpeechErrors.SERVER_DISCONNECTED))
         assertFalse(RecognizerRoute.shouldAdvance(SpeechErrors.INSUFFICIENT_PERMISSIONS))
         assertFalse(RecognizerRoute.shouldAdvance(SpeechErrors.AUDIO))
         assertFalse(RecognizerRoute.shouldAdvance(SpeechErrors.NO_MATCH))
         assertFalse(RecognizerRoute.shouldAdvance(SpeechErrors.SPEECH_TIMEOUT))
+        assertTrue(RecognizerRoute.shouldAdvance(SpeechErrors.CLIENT))
+        assertTrue(RecognizerRoute.shouldAdvance(SpeechErrors.RECOGNIZER_BUSY))
         assertEquals(9, SpeechErrors.INSUFFICIENT_PERMISSIONS)
         assertEquals("ERROR_INSUFFICIENT_PERMISSIONS", SpeechErrors.name(9))
         assertEquals(RecognizerRoute.KATNISS, RecognizerRoute.normalizeSetting("com.google.android.katniss/.KatnissRecognitionService"))
         assertEquals(RecognizerRoute.GOOGLE, RecognizerRoute.normalizeSetting(RecognizerRoute.GOOGLE_COMPONENT))
         assertEquals("", RecognizerRoute.normalizeSetting("com.example/.Other"))
         assertEquals(RecognizerRoute.ON_DEVICE, RecognizerRoute.normalizeSetting(RecognizerRoute.ON_DEVICE))
+    }
+
+    @Test
+    fun silenceEndsTheListenAndANetworkErrorRecreatesOnce() {
+        assertTrue(SpeechRetry.silence(SpeechErrors.NO_MATCH))
+        assertTrue(SpeechRetry.silence(SpeechErrors.SPEECH_TIMEOUT))
+        assertFalse(SpeechRetry.silence(SpeechErrors.NETWORK))
+        assertFalse(SpeechRetry.silence(SpeechErrors.CLIENT))
+        assertFalse(SpeechRetry.hop(SpeechErrors.NO_MATCH))
+        assertFalse(SpeechRetry.hop(SpeechErrors.SPEECH_TIMEOUT))
+        assertFalse(SpeechRetry.hop(SpeechErrors.NETWORK))
+        assertTrue(SpeechRetry.hop(SpeechErrors.CLIENT))
+        assertTrue(SpeechRetry.hop(SpeechErrors.RECOGNIZER_BUSY))
+        assertTrue(SpeechRetry.recreate(SpeechErrors.NETWORK, alreadyRecreated = false))
+        assertTrue(SpeechRetry.recreate(SpeechErrors.NETWORK_TIMEOUT, alreadyRecreated = false))
+        assertFalse(SpeechRetry.recreate(SpeechErrors.NETWORK, alreadyRecreated = true))
+        assertFalse(SpeechRetry.recreate(SpeechErrors.NO_MATCH, alreadyRecreated = false))
+        assertFalse(SpeechRetry.recreate(SpeechErrors.SPEECH_TIMEOUT, alreadyRecreated = false))
+        assertFalse(SpeechRetry.recreate(SpeechErrors.CLIENT, alreadyRecreated = false))
+        assertFalse(SpeechRetry.recreate(SpeechErrors.INSUFFICIENT_PERMISSIONS, alreadyRecreated = false))
+        assertEquals(6_000L, SpeechRetry.ATTEMPT_LIMIT_MS)
+        assertEquals(1_500L, SpeechRetry.RESULT_GRACE_MS)
+        assertEquals(3_000L, SpeechRetry.ERROR_HOLD_MS)
+        assertEquals(1_600L, SpeechRetry.SILENCE_HOLD_MS)
+        assertTrue(SpeechRetry.SILENCE_HOLD_MS < SpeechRetry.ATTEMPT_LIMIT_MS)
     }
 
     @Test

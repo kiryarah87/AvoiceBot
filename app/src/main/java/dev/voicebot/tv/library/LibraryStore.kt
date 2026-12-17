@@ -3,14 +3,16 @@ package dev.voicebot.tv.library
 import android.content.Context
 import android.util.Log
 import dev.voicebot.tv.Logx
+import dev.voicebot.tv.data.StorageTrim
 import java.io.File
 import java.util.UUID
 
 /** Watchlist, history, and badge cache in filesDir/library.json. */
-internal class LibraryStore(context: Context) {
-    private val file = File(context.filesDir, FILE)
+internal class LibraryStore internal constructor(private val file: File) {
+    constructor(context: Context) : this(File(context.filesDir, FILE))
+
     private val lock = Any()
-    private var snapshot = readFile()
+    private var snapshot = LibraryFiles.load(file)
 
     fun items(): List<WatchItem> = synchronized(lock) { snapshot.items.toList() }
 
@@ -107,6 +109,21 @@ internal class LibraryStore(context: Context) {
         update
     }
 
+    /** Watch history older than 180 days. Watchlist rows are not examined. */
+    fun dropOldHistory(now: Long): Long {
+        synchronized(lock) {
+            val kept = snapshot.history.filter { entry ->
+                StorageTrim.keepHistory(entry.lastSeen, entry.startedAt, now)
+            }
+            if (kept.size == snapshot.history.size) return 0L
+            val before = if (file.isFile) file.length() else 0L
+            snapshot = snapshot.copy(history = kept)
+            write()
+            val after = if (file.isFile) file.length() else 0L
+            return (before - after).coerceAtLeast(0L)
+        }
+    }
+
     fun edit(block: (LibrarySnapshot) -> LibrarySnapshot) = synchronized(lock) {
         snapshot = block(snapshot)
         write()
@@ -151,31 +168,15 @@ internal class LibraryStore(context: Context) {
         )
     }
 
-    private fun readFile(): LibrarySnapshot {
-        if (!file.isFile) return LibrarySnapshot()
-        return try {
-            LibraryCodec.decode(file.readText(Charsets.UTF_8))
-        } catch (error: Exception) {
-            Log.w(Logx.TAG, "Library file was unreadable", error)
-            LibrarySnapshot()
-        }
-    }
-
     private fun write() {
+        val payload = try {
+            LibraryCodec.encode(snapshot)
+        } catch (error: Exception) {
+            Log.w(Logx.TAG, "Library file was not saved", error)
+            return
+        }
         try {
-            file.parentFile?.mkdirs()
-            val payload = LibraryCodec.encode(snapshot)
-            val tmp = File(file.parentFile, "$FILE.tmp")
-            tmp.writeText(payload, Charsets.UTF_8)
-            if (file.exists() && !file.delete()) {
-                file.writeText(payload, Charsets.UTF_8)
-                tmp.delete()
-                return
-            }
-            if (!tmp.renameTo(file)) {
-                file.writeText(payload, Charsets.UTF_8)
-                tmp.delete()
-            }
+            LibraryFiles.commit(file, payload)
         } catch (error: Exception) {
             Log.w(Logx.TAG, "Library file was not saved", error)
         }

@@ -71,66 +71,90 @@ internal object LibraryCodec {
         )
     }
 
-    fun decode(json: String): LibrarySnapshot {
+    fun decode(json: String): LibrarySnapshot = decodeOrNull(json) ?: LibrarySnapshot()
+
+    /**
+     * Null means the bytes are not a library we can trust.
+     * An empty list is a real snapshot. A file that names works we could not read is null,
+     * so a later save cannot replace those bytes with `"items":[]`.
+     */
+    fun decodeOrNull(json: String): LibrarySnapshot? {
         if (json.isBlank()) return LibrarySnapshot()
         val root = try {
             Json.parse(json)
         } catch (_: ProtocolException) {
-            return LibrarySnapshot()
+            return null
+        } catch (_: Exception) {
+            return null
         }
-        if (root !is Map<*, *>) return LibrarySnapshot()
-        return LibrarySnapshot(
-            items = objects(root["items"]).mapNotNull { item ->
-                val title = text(item["title"]) ?: return@mapNotNull null
-                WatchItem(
-                    id = text(item["id"]) ?: title,
-                    title = title,
-                    originalTitle = text(item["originalTitle"]),
-                    year = int(item["year"]),
-                    kind = text(item["kind"]) ?: KIND_FILM,
-                    tmdbId = text(item["tmdbId"]),
-                    poster = text(item["poster"]),
-                    packageName = text(item["packageName"]),
-                    openUrl = text(item["openUrl"]),
-                    addedAt = long(item["addedAt"]) ?: 0L,
-                    watched = item["watched"] == true,
-                    lastKnown = mark(item["lastKnown"]),
-                    freshEpisode = mark(item["freshEpisode"]),
-                    freshAnnounced = item["freshAnnounced"] == true,
-                    freshWhere = text(item["freshWhere"]),
-                )
-            },
-            history = objects(root["history"]).mapNotNull { entry ->
-                val title = text(entry["title"]) ?: return@mapNotNull null
-                HistoryEntry(
-                    id = text(entry["id"]) ?: title,
-                    title = title,
-                    year = int(entry["year"]),
-                    tmdbId = text(entry["tmdbId"]),
-                    packageName = text(entry["packageName"]),
-                    openUrl = text(entry["openUrl"]),
-                    kind = text(entry["kind"]) ?: KIND_FILM,
-                    startedAt = long(entry["startedAt"]) ?: 0L,
-                    positionMs = long(entry["positionMs"]) ?: 0L,
-                    durationMs = long(entry["durationMs"]) ?: 0L,
-                    lastSeen = long(entry["lastSeen"]) ?: 0L,
-                    finished = entry["finished"] == true,
-                    poster = text(entry["poster"]),
-                    lastKnown = mark(entry["lastKnown"]),
-                    freshEpisode = mark(entry["freshEpisode"]),
-                    freshAnnounced = entry["freshAnnounced"] == true,
-                    freshWhere = text(entry["freshWhere"]),
-                )
-            },
-            badges = objects(root["badges"]).mapNotNull { note ->
-                val key = text(note["key"]) ?: return@mapNotNull null
-                BadgeNote(
-                    key = key,
-                    at = long(note["at"]) ?: 0L,
-                    labels = (note["labels"] as? List<*>)?.mapNotNull { it as? String }.orEmpty(),
-                )
-            },
+        val snapshot = when (root) {
+            is List<*> -> LibrarySnapshot(items = root.mapNotNull { (it as? Map<*, *>)?.let { item -> watchItem(item) } })
+            is Map<*, *> -> LibrarySnapshot(
+                items = objects(root["items"] ?: root["watchlist"] ?: root["list"]).mapNotNull { watchItem(it) },
+                history = objects(root["history"]).mapNotNull { historyItem(it) },
+                badges = objects(root["badges"]).mapNotNull { badge(it) },
+            )
+            else -> return null
+        }
+        if (snapshot.items.isEmpty() && snapshot.history.isEmpty() && namesAWork(json)) return null
+        return snapshot
+    }
+
+    private fun watchItem(item: Map<*, *>): WatchItem? {
+        val title = text(item["title"]) ?: text(item["name"]) ?: return null
+        return WatchItem(
+            id = text(item["id"]) ?: title,
+            title = title,
+            originalTitle = text(item["originalTitle"]) ?: text(item["original_title"]),
+            year = int(item["year"]),
+            kind = kind(item["kind"] ?: item["type"] ?: item["media_type"]),
+            tmdbId = text(item["tmdbId"]) ?: text(item["tmdb_id"]),
+            poster = text(item["poster"]) ?: text(item["posterUrl"]) ?: text(item["image"]),
+            packageName = text(item["packageName"]) ?: text(item["package"]),
+            openUrl = text(item["openUrl"]) ?: text(item["open_url"]),
+            addedAt = long(item["addedAt"]) ?: long(item["added_at"]) ?: 0L,
+            watched = truth(item["watched"]),
+            lastKnown = mark(item["lastKnown"]),
+            freshEpisode = mark(item["freshEpisode"]),
+            freshAnnounced = truth(item["freshAnnounced"]),
+            freshWhere = text(item["freshWhere"]),
         )
+    }
+
+    private fun historyItem(entry: Map<*, *>): HistoryEntry? {
+        val title = text(entry["title"]) ?: text(entry["name"]) ?: return null
+        return HistoryEntry(
+            id = text(entry["id"]) ?: title,
+            title = title,
+            year = int(entry["year"]),
+            tmdbId = text(entry["tmdbId"]) ?: text(entry["tmdb_id"]),
+            packageName = text(entry["packageName"]) ?: text(entry["package"]),
+            openUrl = text(entry["openUrl"]) ?: text(entry["open_url"]),
+            kind = kind(entry["kind"] ?: entry["type"]),
+            startedAt = long(entry["startedAt"]) ?: 0L,
+            positionMs = long(entry["positionMs"]) ?: 0L,
+            durationMs = long(entry["durationMs"]) ?: 0L,
+            lastSeen = long(entry["lastSeen"]) ?: 0L,
+            finished = truth(entry["finished"]),
+            poster = text(entry["poster"]) ?: text(entry["posterUrl"]) ?: text(entry["image"]),
+            lastKnown = mark(entry["lastKnown"]),
+            freshEpisode = mark(entry["freshEpisode"]),
+            freshAnnounced = truth(entry["freshAnnounced"]),
+            freshWhere = text(entry["freshWhere"]),
+        )
+    }
+
+    private fun badge(note: Map<*, *>): BadgeNote? {
+        val key = text(note["key"]) ?: return null
+        return BadgeNote(
+            key = key,
+            at = long(note["at"]) ?: 0L,
+            labels = (note["labels"] as? List<*>)?.mapNotNull { text(it) }.orEmpty(),
+        )
+    }
+
+    private fun namesAWork(json: String): Boolean {
+        return Regex(""""(?:title|name)"\s*:""").containsMatchIn(json)
     }
 
     private fun objects(value: Any?): List<Map<*, *>> {
@@ -139,7 +163,33 @@ internal object LibraryCodec {
     }
 
     private fun text(value: Any?): String? {
-        return (value as? String)?.trim()?.ifEmpty { null }
+        val raw = when (value) {
+            is String -> value
+            is Long -> value.toString()
+            is Int -> value.toString()
+            is Double -> if (value % 1.0 == 0.0) value.toLong().toString() else value.toString()
+            else -> return null
+        }
+        return raw.trim().ifEmpty { null }
+    }
+
+    private fun truth(value: Any?): Boolean {
+        return when (value) {
+            true -> true
+            is Number -> value.toInt() != 0
+            is String -> value.equals("true", true) || value == "1"
+            else -> false
+        }
+    }
+
+    private fun kind(value: Any?): String {
+        val raw = text(value) ?: return KIND_FILM
+        return when (raw.lowercase()) {
+            "tv", "series", "show" -> KIND_SERIES
+            "movie", "film" -> KIND_FILM
+            "youtube", "video" -> KIND_YOUTUBE
+            else -> raw
+        }
     }
 
     private fun long(value: Any?): Long? {
@@ -151,7 +201,10 @@ internal object LibraryCodec {
         }
     }
 
-    private fun int(value: Any?): Int? = long(value)?.toInt()
+    private fun int(value: Any?): Int? {
+        if (value is String) return value.trim().toIntOrNull()
+        return long(value)?.toInt()
+    }
 
     private fun markMap(mark: EpisodeMark?): Map<String, Any?>? {
         mark ?: return null

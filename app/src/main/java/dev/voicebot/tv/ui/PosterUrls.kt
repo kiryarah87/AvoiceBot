@@ -62,3 +62,31 @@ internal object PosterUrls {
         return "$scheme://${uri.host}$port$path$query"
     }
 }
+
+/**
+ * image.tmdb.org is blocked from Russia, and nmtmdb.duckdns.org answers 400
+ * for the posters this box asks for. Lampa/cub mirrors serve the same `/t/p/` path.
+ */
+internal object PosterMirrors {
+    private val preferred = listOf("imagetmdb.cub.red", "imagetmdb.com")
+    private val skipOriginal = setOf("image.tmdb.org", "nmtmdb.duckdns.org")
+    private val tmdbPath = Regex("""/t/p/([^/]+)/(.+)$""", RegexOption.IGNORE_CASE)
+
+    fun candidates(resolved: String): List<String> {
+        val uri = try {
+            URI(resolved)
+        } catch (_: Exception) {
+            return listOf(resolved)
+        }
+        val path = uri.rawPath ?: return listOf(resolved)
+        val match = tmdbPath.find(path) ?: return listOf(resolved)
+        val size = match.groupValues[1]
+        val file = match.groupValues[2]
+        val ordered = LinkedHashSet<String>()
+        for (host in preferred) ordered += "https://$host/t/p/$size/$file"
+        val host = uri.host?.lowercase()
+        if (host != null && host !in skipOriginal && host !in preferred) ordered += resolved
+        ordered += "https://image.tmdb.org/t/p/$size/$file"
+        return ordered.toList()
+    }
+}

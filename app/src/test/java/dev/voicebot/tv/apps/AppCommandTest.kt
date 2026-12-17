@@ -52,6 +52,28 @@ class AppCommandTest {
     }
 
     @Test
+    fun zonaOnTheBoxResolvesByPrepositionalName() {
+        val box = listOf(
+            KnownApp("com.android.chrome", "Chrome", false),
+            KnownApp("mobi.zona", "Zona", true),
+            KnownApp("top.rootu.lampa", "Lampa", true),
+        )
+        val decision = AppCommands.decide("открой фильм Матрица в Зоне", box, rules)
+        assertTrue(decision is CommandDecision.InApp)
+        val inApp = decision as CommandDecision.InApp
+        assertEquals("mobi.zona", inApp.app.packageName)
+        assertEquals("Матрица", inApp.rawTitle)
+
+        val missing = AppCommands.decide(
+            "открой фильм Матрица в Зоне",
+            listOf(KnownApp("com.android.chrome", "Chrome", false)),
+            rules,
+        )
+        assertTrue(missing is CommandDecision.Forward)
+        assertEquals("target-unresolved", (missing as CommandDecision.Forward).reason)
+    }
+
+    @Test
     fun zonaDoesNotOpenZonaPlus() {
         assertPackage("Запусти зону", "com.zona.app")
     }

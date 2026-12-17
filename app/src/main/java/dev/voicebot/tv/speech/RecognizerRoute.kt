@@ -2,8 +2,13 @@ package dev.voicebot.tv.speech
 
 /**
  * Order of recognition services. Automatic starts at Katniss, then the Google
- * voice-search service, then on-device when the device has it. A network failure
- * waits [DELAY_SHORT_MS] before the second try and [DELAY_LONG_MS] before the third.
+ * voice-search service, then on-device when the device has it. A listening
+ * session uses the first service only. Silence ([SpeechErrors.NO_MATCH],
+ * [SpeechErrors.SPEECH_TIMEOUT], or the no-result cap) does not walk the list.
+ * [shouldAdvance] is a broken binding, and that hops once. The gaps are
+ * [DELAY_SHORT_MS] and [DELAY_LONG_MS]. Only the on-device engine asks for
+ * offline recognition. Katniss with EXTRA_PREFER_OFFLINE returns ERROR_NETWORK
+ * on this box instead of using the network path that 1.1.4 used.
  */
 internal object RecognizerRoute {
     const val AUTO = ""
@@ -46,18 +51,18 @@ internal object RecognizerRoute {
         return ordered.mapIndexed { index, id ->
             Attempt(
                 id = id,
-                preferOffline = id == ON_DEVICE || index == 0,
+                preferOffline = id == ON_DEVICE,
                 delayBeforeMs = delays.getOrElse(index) { DELAY_LONG_MS },
             )
         }
     }
 
-    /** Network and server failures try the next service. Silence and permission errors do not. */
+    /**
+     * A broken recognizer may try the next service once.
+     * Silence, network errors, and permission errors stay put.
+     */
     fun shouldAdvance(code: Int): Boolean {
-        return code == SpeechErrors.NETWORK_TIMEOUT ||
-            code == SpeechErrors.NETWORK ||
-            code == SpeechErrors.SERVER ||
-            code == SpeechErrors.SERVER_DISCONNECTED
+        return code == SpeechErrors.CLIENT || code == SpeechErrors.RECOGNIZER_BUSY
     }
 
     fun normalizeSetting(saved: String): String {

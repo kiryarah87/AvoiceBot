@@ -1,6 +1,8 @@
 package dev.voicebot.tv.apps
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import dev.voicebot.tv.Logx
 import dev.voicebot.tv.R
@@ -28,12 +30,47 @@ class CommandCenter(
     private val onFailed: () -> Unit = {},
 ) {
     private val launcher = AppLauncher(context)
+    private val main = Handler(Looper.getMainLooper())
     private var directed: CommandDecision.InApp? = null
+    private var commandGen = 0
 
-    /** @return true when the bridge must not also receive [text] */
-    fun handle(text: String): Boolean {
+    /**
+     * @param onForward runs later, on the main thread, when a background
+     * `/apps` lookup still cannot name the app. The bridge must not also
+     * receive [text] until then.
+     * @return true when this call consumed [text]
+     */
+    fun handle(text: String, onForward: () -> Unit = {}): Boolean {
+        val gen = ++commandGen
         val rules = AliasTable.resolve(SettingsStore.read(context).appAliases)
-        val decision = AppCommands.decide(text, catalog.refresh(), rules)
+        val local = catalog.refresh()
+        val decision = AppCommands.decide(text, local, rules)
+        if (decision is CommandDecision.Forward && decision.reason == "target-unresolved" && !catalog.providersFresh()) {
+            onNarrate(context.getString(R.string.pill_searching), true)
+            catalog.fetchProviders {
+                main.post {
+                    if (gen != commandGen) return@post
+                    val merged = catalog.mergeProviders(local)
+                    val next = if (merged.size != local.size) {
+                        AppCommands.decide(text, merged, rules)
+                    } else {
+                        decision
+                    }
+                    if (!dispatch(text, next)) onForward()
+                }
+            }
+            return true
+        }
+        val resolved = if (decision is CommandDecision.Forward && decision.reason == "target-unresolved") {
+            val merged = catalog.mergeProviders(local)
+            if (merged.size != local.size) AppCommands.decide(text, merged, rules) else decision
+        } else {
+            decision
+        }
+        return dispatch(text, resolved)
+    }
+
+    private fun dispatch(text: String, decision: CommandDecision): Boolean {
         logDecision(decision)
         return when (decision) {
             is CommandDecision.Forward -> false

@@ -42,6 +42,7 @@ object SettingsStore {
     private const val KEY_STANDBY = "standby_keycode"
     private const val KEY_VOLUME_STEPS = "sleep_volume_steps"
     private const val KEY_EPISODE_CHECK = "episode_check_at"
+    private const val KEY_HOUSEKEEPING = "housekeeping_at"
 
     fun read(context: Context): AppSettings {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -80,6 +81,17 @@ object SettingsStore {
             .edit()
             .putLong(KEY_EPISODE_CHECK, at)
             .apply()
+    }
+
+    fun housekeepingAt(context: Context): Long {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_HOUSEKEEPING, 0L)
+    }
+
+    fun setHousekeepingAt(context: Context, at: Long) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_HOUSEKEEPING, at)
+            .commit()
     }
 
     fun write(context: Context, settings: AppSettings) {

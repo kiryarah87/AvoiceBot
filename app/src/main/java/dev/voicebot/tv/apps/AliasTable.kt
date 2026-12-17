@@ -21,10 +21,10 @@ internal object AliasTable {
         ютуб, youtube, ютубе = org.smarttube.stable, com.google.android.youtube.tv, com.google.android.youtube video
         кинопоиск, кинопоиске = kinopoisk
         вк видео, вквидео, вк, vk = com.vk.tv, vk.video, vk
-        лампа, lampa, лампе, лампу = lampa
-        нум, num, нуме = num
-        зона, zona, зоне, зону = zona
-        сина, seena, сине = seena, sina
+        лампа, lampa, лампе, лампу = top.rootu.lampa, lampa
+        нум, num, нуме = ru.yourok.num, num
+        зона, zona, зоне, зону = mobi.zona, zona
+        сина, seena, сине = com.seena.app, seena, sina
         лмд, lmd = lmd
         кинотренд = kinotrend
         настройки = com.android.tv.settings, com.android.settings

@@ -6,6 +6,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+
 val keystorePropertiesFile = rootProject.file("keystore.properties")
 val keystoreProperties = Properties()
 if (keystorePropertiesFile.exists()) {
@@ -35,8 +36,8 @@ android {
         applicationId = "dev.voicebot.tv"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "1.2.0"
+        versionCode = 16
+        versionName = "1.2.4"
         ndk {
             // The set-top box userspace is 32-bit (armeabi-v7a). The app is Kotlin
             // only; this filter keeps any future native library from shipping arm64.

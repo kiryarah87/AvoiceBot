@@ -21,7 +21,7 @@ class TranscriptStore(
     fun add(message: TranscriptMessage) {
         synchronized(lock) {
             messages += message
-            while (messages.size > MAX) messages.removeAt(0)
+            while (messages.size > StorageTrim.MAX_MESSAGES) messages.removeAt(0)
             saveLocked()
         }
     }
@@ -31,8 +31,21 @@ class TranscriptStore(
             val index = messages.indexOfFirst { it.id == message.id }
             if (index >= 0) messages.removeAt(index)
             messages += message
-            while (messages.size > MAX) messages.removeAt(0)
+            while (messages.size > StorageTrim.MAX_MESSAGES) messages.removeAt(0)
             saveLocked()
+        }
+    }
+
+    /** Drops messages outside the last 200 or the last 30 days, whichever set is smaller. */
+    fun trim(now: Long): Boolean {
+        synchronized(lock) {
+            val keep = StorageTrim.chatIndexes(messages.map { it.timestamp }, now)
+            val next = keep.map { messages[it] }
+            if (next == messages.toList()) return false
+            messages.clear()
+            messages.addAll(next)
+            saveLocked()
+            return true
         }
     }
 
@@ -42,7 +55,7 @@ class TranscriptStore(
             val parsed = Protocol.parseTranscript(file.readText(Charsets.UTF_8))
             synchronized(lock) {
                 messages.clear()
-                messages.addAll(parsed.takeLast(MAX))
+                messages.addAll(parsed.takeLast(StorageTrim.MAX_MESSAGES))
             }
         } catch (error: ProtocolException) {
             log("transcript rejected: ${error.message}")
@@ -54,22 +67,7 @@ class TranscriptStore(
     }
 
     private fun saveLocked() {
-        file.parentFile?.mkdirs()
-        val payload = Protocol.encodeTranscript(messages)
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(payload, Charsets.UTF_8)
-        if (file.exists() && !file.delete()) {
-            file.writeText(payload, Charsets.UTF_8)
-            tmp.delete()
-            return
-        }
-        if (!tmp.renameTo(file)) {
-            file.writeText(payload, Charsets.UTF_8)
-            tmp.delete()
-        }
-    }
-
-    companion object {
-        private const val MAX = 200
+        val payload = Protocol.encodeTranscript(messages).toByteArray(Charsets.UTF_8)
+        DurableFile.write(file, payload)
     }
 }

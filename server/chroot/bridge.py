@@ -154,7 +154,7 @@ def tmdb_collection(kind="movie", genres=None, year=None, date_from=None, date_t
     return [film_card(m, kind) for m in res[:limit]]
 
 
-def tmdb_titles(items, limit=12):
+def tmdb_titles(items, limit=12, raw=None):
     def one(it):
         kind = "tv" if it.get("type") == "tv" else "movie"
         p = {"query": it.get("title", "")}
@@ -163,6 +163,8 @@ def tmdb_titles(items, limit=12):
         try:
             d = tmdb("search/" + kind, **p)
             r = [m for m in d.get("results", []) if m.get("poster_path")]
+            if r and raw is not None:
+                return (film_card(r[0], kind), r[0], kind)  # raw TMDB item kept for the genre check
             return film_card(r[0], kind) if r else None
         except Exception as e:
             log("tmdb search fail", it, e)
@@ -170,6 +172,14 @@ def tmdb_titles(items, limit=12):
     # keep the input (agent) order explicitly: collect every result with its index, then sort by it
     futs = [(i, POOL.submit(one, it)) for i, it in enumerate(items[:limit])]
     out = [f.result() for _, f in sorted(futs, key=lambda x: x[0])]
+    if raw is not None:
+        # raw[card openUrl] = (raw TMDB item, kind), so callers can check genres without extra requests
+        res = []
+        for x in out:
+            if x:
+                raw[x[0]["openUrl"]] = (x[1], x[2])
+                res.append(x[0])
+        return res
     return [c for c in out if c]
 
 
@@ -279,6 +289,157 @@ def apps_search(query, apps=None, limit_per_app=6):
     film_cards.sort(key=lambda x: x.pop("_sort"))
     log("apps_search", query, "ms=%s" % d.get("ms"), "found_in=%s" % found_in)
     return film_cards, yt_cards, found_in
+
+
+# ---------------------------------------------------------------- title lookup with a type prefix / misspelling
+# The app's watchlist lookup sends «фильм <название>» / «фильм или сериал <название>». Providers and TMDB then
+# search the literal phrase, so a misspelled title («фильм Книга эллая») found nothing usable.
+import difflib
+
+_TYPE_PREFIX = re.compile(
+    r"^(?:пожалуйста\s+)?(?:(?:найди|найти|поищи|покажи)\s+)?(?:мне\s+)?"
+    r"(?:фильм\s+или\s+сериал|сериал\s+или\s+фильм|мультфильм|мультсериал|мульт|фильм|сериал|кино)\s+(?=\S)", re.I)
+FUZZY_MIN = 0.75
+TITLE_TMDB_TIMEOUT = 6
+
+
+def split_type_prefix(q):
+    """('фильм'|'сериал'|None, title without the leading type word)."""
+    m = _TYPE_PREFIX.match(q or "")
+    if not m:
+        return None, (q or "").strip()
+    head = m.group(0).lower()
+    rest = q[m.end():].strip()
+    if not rest:
+        return None, (q or "").strip()
+    kind = "tv" if ("сериал" in head and "фильм или" not in head and "или сериал" not in head) else "movie"
+    if "или" in head:
+        kind = None
+    return kind, rest
+
+
+def _sim(a, b):
+    return difflib.SequenceMatcher(None, norm(a), norm(b)).ratio()
+
+
+def _tmdb_candidates(query, kind=None):
+    paths = ["search/multi"] if kind is None else ["search/" + kind]
+    out = []
+    for path in paths:
+        try:
+            for m in tmdb(path, timeout=TITLE_TMDB_TIMEOUT, query=query, include_adult="false").get("results", []):
+                mt = m.get("media_type") or ("tv" if path.endswith("tv") else "movie")
+                if mt in ("movie", "tv"):
+                    m = dict(m)
+                    m["_kind"] = mt
+                    out.append(m)
+        except Exception as e:
+            log("tmdb title search fail", path, query, type(e).__name__)
+    return out
+
+
+def resolve_title_tmdb(title, kind=None):
+    """Canonical TMDB hit for a (possibly misspelled) title: exact/close ru or original title, else fuzzy
+    search by the longest word. Returns (media dict, similarity) or (None, 0)."""
+    want = norm(title)
+    if not want:
+        return None, 0.0
+
+    def best(cands):
+        top, score = None, 0.0
+        for m in cands:
+            names = [m.get("title"), m.get("name"), m.get("original_title"), m.get("original_name")]
+            s = max(_sim(want, n) for n in names if n)
+            # prefer closer titles; on ties prefer the more popular one
+            if s > score + 1e-9 or (abs(s - score) < 1e-9 and top is not None and
+                                    (m.get("popularity") or 0) > (top.get("popularity") or 0)):
+                top, score = m, s
+        return top, score
+
+    top, score = best(_tmdb_candidates(title, kind))
+    if top is not None and score >= FUZZY_MIN:
+        return top, score
+    words = sorted([w for w in want.split() if len(w) >= 4], key=len, reverse=True)
+    futs = [POOL.submit(_tmdb_candidates, w, kind) for w in words[:2]]
+    cands = []
+    for f in futs:
+        try:
+            cands += f.result()
+        except Exception:
+            pass
+    top2, score2 = best(cands)
+    if top2 is not None and score2 >= FUZZY_MIN and score2 > score:
+        return top2, score2
+    return (top, score) if top is not None and score >= FUZZY_MIN else (None, score)
+
+
+def _exact_film(cards, title):
+    n = norm(title)
+    return any(norm(c.get("title")) == n for c in cards)
+
+
+def title_lookup(q, max_cards):
+    """Title search for «[type] <title>». Returns (reply, cards) or None to keep the old behaviour."""
+    kind, title = split_type_prefix(q)
+    prefixed = title != q.strip()
+    films, yts, found_in = [], [], []
+    fut_tm = POOL.submit(resolve_title_tmdb, title, kind) if prefixed else None
+    try:
+        films, yts, found_in = apps_search(title)
+    except Exception as e:
+        log("apps_search fail", title, type(e).__name__)
+    if _exact_film(films, title):
+        if not prefixed:
+            return None
+        cards = films[:max_cards]
+        return "«%s» есть в приложениях: %s." % (title, ", ".join(x for x in found_in if x != "SmartTube") or ", ".join(found_in)), cards
+    if fut_tm is None:
+        fut_tm = POOL.submit(resolve_title_tmdb, title, kind)
+    try:
+        tm, score = fut_tm.result()
+    except Exception as e:
+        log("tmdb resolve fail", title, type(e).__name__)
+        tm, score = None, 0.0
+    if tm is None:
+        log("title resolve miss", q, "->", title, "best=%.2f" % score)
+        return None
+    tkind = tm.get("_kind", "movie")
+    canon = tm.get("title") or tm.get("name") or title
+    log("title resolve", q, "->", title, "=>", canon, tm.get("id"), "sim=%.2f" % score)
+    films2, found2 = [], []
+    if norm(canon) != norm(title):
+        names = [canon] + [x for x in (tm.get("original_title"), tm.get("original_name")) if x and norm(x) != norm(canon)]
+        futs = [POOL.submit(apps_search, n) for n in names[:2]]
+        for f in futs:
+            try:
+                ff, _, fi = f.result()
+            except Exception as e:
+                log("apps_search fail", canon, type(e).__name__)
+                continue
+            ff = [c for c in ff if _sim(canon, c.get("title")) >= 0.8 or relevant(canon, c.get("title"))]
+            if ff and not films2:
+                films2, found2 = ff, fi
+    tcard = film_card(tm, tkind)
+    year = None
+    m = re.match(r"(\d{4})", tcard.get("subtitle") or "")
+    if m:
+        year = int(m.group(1))
+    if year:
+        films2 = [c for c in films2 if not _other_year(c, year)] or films2
+    cards = films2[:max_cards]
+    if tcard.get("imageUrl"):
+        for c in cards:
+            if not c.get("imageUrl"):
+                c["imageUrl"] = tcard["imageUrl"]
+    cards.append(tcard)
+    src = ", ".join(x for x in found2 if x != "SmartTube")
+    reply = "Нашёл «%s»%s." % (canon, (" в приложениях: " + src) if src else "")
+    return reply, cards[:max_cards + 1]
+
+
+def _other_year(card, year):
+    ys = [int(y) for y in re.findall(r"(?<!\d)((?:19|20)\d\d)(?!\d)", card.get("subtitle") or "")]
+    return bool(ys) and all(abs(y - year) > 1 for y in ys)
 
 
 # ---------------------------------------------------------------- watch context (from the app: history / watchlist)
@@ -500,6 +661,94 @@ def _mood_ok(m, kind, exclude):
     return True
 
 
+def _genre_spec(p, kind=None):
+    """(required genre ids, require_all) for a mood request, or (None, False) if it names no genre.
+    Same mapping as the discover query: TV ids differ, family + animation must both match, otherwise any."""
+    gs = list(p.get("genres") or [])
+    if not gs:
+        return None, False
+    kind = kind or p.get("kind") or "movie"
+    if kind == "tv":
+        gs = [TV_GENRES.get(g, g) for g in gs]
+    gs = list(dict.fromkeys(gs))
+    return gs, (10751 in gs and 16 in gs)
+
+
+def _genre_ids_of(m):
+    ids = m.get("genre_ids")
+    if ids is None and isinstance(m.get("genres"), list):
+        ids = [g.get("id") for g in m["genres"] if isinstance(g, dict)]
+    if ids is None:
+        return None
+    out = set()
+    for g in ids:
+        try:
+            out.add(int(g))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+COMEDY_EXCLUDE = (53, 27, 80)  # thriller, horror, crime: not for a plain comedy request
+
+
+def _comedy_exclude(p, kind=None):
+    """Genres a card must NOT have: for a plain comedy request (35 wanted, no dark/thriller/horror/crime wanted)."""
+    if not p:
+        return ()
+    gs, _ = _genre_spec(p, kind)
+    if not gs or 35 not in gs:
+        return ()
+    if set(p.get("genres") or []) & set(COMEDY_EXCLUDE):
+        return ()
+    return COMEDY_EXCLUDE
+
+
+def _genre_match(ids, gs, require_all):
+    if not gs or ids is None:
+        return ids is None  # unknown genres are resolved by the caller; here None means "cannot tell"
+    return all(g in ids for g in gs) if require_all else any(g in ids for g in gs)
+
+
+def _fill_genres(items, kind):
+    """Resolve genres of raw TMDB items that carry none, with one parallel batch of detail lookups."""
+    missing = [m for m in items if _genre_ids_of(m) is None and m.get("id")]
+    if not missing:
+        return
+
+    def one(m):
+        try:
+            d = tmdb("%s/%d" % (kind, int(m["id"])))
+            if isinstance(d.get("genres"), list):
+                m["genres"] = d["genres"]
+            elif d.get("genre_ids") is not None:
+                m["genre_ids"] = d["genre_ids"]
+        except Exception as e:
+            log("mood genre lookup fail", kind, m.get("id"), type(e).__name__)
+    for f in [POOL.submit(one, m) for m in missing]:
+        f.result()
+
+
+def _keep_genre(items, gs, require_all, kind, what, exclude_genres=()):
+    """Drop raw TMDB items whose genres do not satisfy the requested genre, or that carry an excluded genre
+    (plain comedy: thriller/horror/crime). Items without genre data are checked via details; if still unknown
+    they are dropped (cannot confirm the genre)."""
+    if not gs:
+        return items
+    _fill_genres(items, kind)
+    kept, dropped = [], []
+    for m in items:
+        ids = _genre_ids_of(m)
+        if (ids is not None and _genre_match(ids, gs, require_all)
+                and not (exclude_genres and ids & set(exclude_genres))):
+            kept.append(m)
+        else:
+            dropped.append(m.get("title") or m.get("name"))
+    if dropped:
+        log("mood drop genre mismatch", what, gs, len(dropped), dropped[:8])
+    return kept
+
+
 def mood_discover(p, exclude, limit=MOOD_LIMIT):
     kind = p["kind"]
     params = {"sort_by": "popularity.desc", "include_adult": "false", "vote_count.gte": 300,
@@ -515,6 +764,10 @@ def mood_discover(p, exclude, limit=MOOD_LIMIT):
     if kind == "movie":
         params["with_release_type"] = "4|5"
     params.update(_fresh_bounds(p.get("fresh"), kind))
+    gs, require_all = _genre_spec(p, kind)
+    excl = _comedy_exclude(p, kind)
+    if excl and kind == "movie":
+        params["without_genres"] = ",".join(str(g) for g in excl)
     res = []
     for page in (1, 2, 3):
         params["page"] = page
@@ -522,6 +775,8 @@ def mood_discover(p, exclude, limit=MOOD_LIMIT):
         for m in d.get("results", []):
             if _mood_ok(m, kind, exclude) and all(m.get("id") != r.get("id") for r in res):
                 res.append(m)
+        # with_genres is only a request to the API/mirror: re-check genre_ids of what actually came back
+        res = _keep_genre(res, gs, require_all, kind, "discover", excl)
         if len(res) >= limit or page >= d.get("total_pages", 1):
             break
     return [film_card(m, kind) for m in res[:limit]]
@@ -559,6 +814,8 @@ def mood_like(p, exclude, limit=MOOD_LIMIT):
                 res.append(m)
         if len(res) >= limit or page >= d.get("total_pages", 1):
             break
+    gs, require_all = _genre_spec(p, kind)
+    res = _keep_genre(res, gs, require_all, kind, "like", _comedy_exclude(p, kind))
     title = src.get("title") or src.get("name") or x
     return [film_card(m, kind) for m in res[:limit]], title
 
@@ -628,14 +885,56 @@ def _card_id(card):
     return int(m.group(1)) if m else None
 
 
-def mood_agent(text, ctx, exclude):
+def mood_agent(text, ctx, exclude, p=None):
     set_progress(MOOD_PROGRESS)
     prompt = MOOD_PROMPT.format(today=datetime.date.today().isoformat(), text=text.replace("»", "").replace("«", ""),
                                 ctx=_ctx_lines(ctx))
+    gs_movie, all_movie = _genre_spec(p) if p else (None, False)
+    # a genre was asked for: fetch discover candidates for it in parallel with the agent, to top up after filtering
+    topup = POOL.submit(mood_discover, p, exclude) if gs_movie else None
     items, reply = parse_mood_items(run_agent_raw(prompt, MOOD_TIMEOUT))
-    cards = tmdb_titles(items, MOOD_LIMIT) if items else []
+    raw = {} if gs_movie else None
+    cards = (tmdb_titles(items, MOOD_LIMIT, raw=raw) if raw is not None else tmdb_titles(items, MOOD_LIMIT)) if items else []
     cards = [c for c in cards if _card_id(c) not in exclude]
-    return ((reply or "Подобрал для вас:") if cards else "Не нашёл, что посоветовать. Попробуйте сказать иначе."), cards[:MOOD_LIMIT]
+    if gs_movie and cards:
+        cards = _agent_genre_filter(cards, raw, p)
+    if topup is not None and len(cards) < MOOD_LIMIT:
+        try:
+            have = {_card_id(c) for c in cards}
+            cards += [c for c in topup.result() if _card_id(c) not in have and _card_id(c) not in exclude]
+        except Exception as e:
+            log("mood topup fail", type(e).__name__)
+    cards = cards[:MOOD_LIMIT]
+    if gs_movie and cards:
+        return mood_reply(p), cards
+    return ((reply or "Подобрал для вас:") if cards else "Не нашёл, что посоветовать. Попробуйте сказать иначе."), cards
+
+
+def _agent_genre_filter(cards, raw, p):
+    """Keep agent-suggested cards whose TMDB genres satisfy the requested genre."""
+    kept = []
+    by_kind = {}
+    for c in cards:
+        info = raw.get(c.get("openUrl"))
+        if info is None:
+            # titles resolved by a replacement tmdb_titles (tests) or unknown: look the id up directly
+            cid = _card_id(c)
+            kind = "tv" if "/tv/" in (c.get("openUrl") or "") else "movie"
+            info = ({"id": cid}, kind) if cid else None
+        if info is None:
+            continue
+        by_kind.setdefault(info[1], []).append(info[0])
+    ok = set()
+    for kind, ms in by_kind.items():
+        gs, require_all = _genre_spec(p, kind)
+        for m in _keep_genre(ms, gs, require_all, kind, "agent", _comedy_exclude(p, kind)):
+            ok.add((kind, m.get("id")))
+    for c in cards:
+        cid = _card_id(c)
+        kind = "tv" if "/tv/" in (c.get("openUrl") or "") else "movie"
+        if (kind, cid) in ok:
+            kept.append(c)
+    return kept
 
 
 def mood_search(text, ctx=None):
@@ -650,13 +949,65 @@ def mood_search(text, ctx=None):
         if cards:
             return mood_reply(p, title), cards
         if not (p["genres"] or p["runtime_lte"]):
-            return mood_agent(text, ctx, exclude)
+            return mood_agent(text, ctx, exclude, p)
     if p["genres"] or p["runtime_lte"]:
         cards = mood_discover(p, exclude)
         if cards:
             return mood_reply(p), cards
         return "Не нашёл подходящих вариантов.", []
-    return mood_agent(text, ctx, exclude)
+    return mood_agent(text, ctx, exclude, p)
+
+
+# ---------------------------------------------------------------- watchlist intents the app did not catch
+# The app handles its own watchlist, but speech variants («виш-лист», «вишнист», no «в») can slip past its
+# phrase parser and reach the bridge. The bridge cannot change the list, so it must not pretend it did.
+LIST_CMD_HINT = "Не понял команду списка. Скажите: добавь <название> в список"
+_LIST_VARIANT = re.compile(r"\b(?:виш|вишь|виж|вотч|watch|wish)\s*-?\s*(?:лист|лыст)\w*|\bвишлис\w*|\bвишн[ие]ст\w*|"
+                           r"\bвотчлист\w*|\bwishlist\w*|\bwatchlist\w*")
+_LIST_WORD = re.compile(r"\b(?:вишлист\w*|список|списке|списка|списку|списки)\b|\bсписок\w* посмотреть позже\b|"
+                        r"\bпосмотреть позже\b")
+_LIST_ADD = re.compile(r"\b(?:добав\w*|занеси|занести|запиши|записать|сохрани|сохранить|отложи|отложить|внеси|внести)\b")
+_LIST_REMOVE = re.compile(r"\b(?:убери|убрать|удали|удалить|вычеркни|вычеркнуть|исключи|исключить|очисти|очистить)\b")
+_LIST_QUESTION = re.compile(r"\b(?:как(?:ой|ая|ое|ие)|что|чего|покажи|показать|открой|зачитай|прочитай|перечисли|"
+                            r"назови|есть ли|сколько)\b")
+_LIST_MINE = re.compile(r"\b(?:у меня|мой|моя|моем|моём|мне|наш)\b")
+
+
+def _list_norm(text):
+    t = (text or "").lower().replace("ё", "е")
+    t = _LIST_VARIANT.sub(" вишлист ", t)
+    t = "".join(ch if (ch.isalnum() or ch.isspace()) else " " for ch in t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def list_intent(text):
+    """'add' / 'remove' for a watchlist change, 'show' for a question about my list, else None."""
+    t = _list_norm(text)
+    if not t or not _LIST_WORD.search(t):
+        return None
+    if _LIST_ADD.search(t):
+        return "add"
+    if _LIST_REMOVE.search(t):
+        return "remove"
+    if "вишлист" in t or _LIST_MINE.search(t) or re.search(r"\bспис(?:ок|ке|ка)\b.*\bпосмотреть\b", t):
+        if _LIST_QUESTION.search(t) or _LIST_MINE.search(t) or t in ("вишлист", "мой вишлист", "список"):
+            return "show"
+    return None
+
+
+def list_intent_answer(intent, context):
+    if intent in ("add", "remove"):
+        return LIST_CMD_HINT, []
+    items = (context or {}).get("watchlist") or []
+    titles = []
+    for it in items:
+        title = (it.get("title") if isinstance(it, dict) else str(it)) or ""
+        title = title.strip()
+        if title and title not in titles:
+            titles.append(title)
+    if not titles:
+        return "Список пуст.", []
+    return "В вашем списке: %s." % ", ".join("«%s»" % x for x in titles), []
 
 
 # ---------------------------------------------------------------- routing
@@ -726,12 +1077,20 @@ AGENT_PROMPT = """Ты планировщик голосового ассист�
 {{"kind":"apps","query":"<точное название фильма/сериала>","reply":"..."}}
 {{"kind":"tmdb_discover","type":"movie|tv","genres":[<id жанров TMDB>],"year":<год или null>,"date_from":"YYYY-MM-DD|null","date_to":"YYYY-MM-DD|null","sort":"vote_average.desc|popularity.desc","quality":true,"reply":"..."}}
 {{"kind":"tmdb_titles","items":[{{"title":"<название>","year":<год>,"type":"movie|tv"}}],"reply":"..."}}  (до 12 реальных тайтлов, для запросов вида «похожие на…», «с актёром…», «экранизации…»)
-{{"kind":"answer","reply":"<короткий ответ по-русски>"}}"""
+{{"kind":"answer","reply":"<короткий ответ по-русски>"}}
+Список «что посмотреть» (вишлист) хранится только в приложении, ты не можешь его менять. Никогда не пиши, что добавил, добавляешь, убрал или удалил что-то в списке/вишлисте. Если спрашивают, что в списке, используй context.watchlist из запроса.{ctx}"""
 
 
-def run_agent(text):
+def run_agent(text, context=None):
     c = conf()
-    prompt = AGENT_PROMPT.format(today=datetime.date.today().isoformat(), text=text.replace("»", "").replace("«", ""))
+    items = (context or {}).get("watchlist") if isinstance(context, dict) else None
+    if items is None:
+        ctx_line = ""
+    else:
+        titles = [str(it.get("title")).strip() for it in items if isinstance(it, dict) and it.get("title")]
+        ctx_line = " context.watchlist: %s." % ("; ".join(titles) if titles else "пусто")
+    prompt = AGENT_PROMPT.format(today=datetime.date.today().isoformat(), text=text.replace("»", "").replace("«", ""),
+                                 ctx=ctx_line)
     os.makedirs("/root/vb-agent", exist_ok=True)
     t0 = time.time()
     p = subprocess.run(["cursor-agent", "-p", prompt, "--model", c["model"], "--output-format", "text", "--trust"],
@@ -1015,6 +1374,21 @@ def descriptive_search(text, max_cards):
         if i == 0 and tm and tm.get("subtitle"):
             m = re.match(r"(\d{4})", tm["subtitle"])
             year0 = int(m.group(1)) if m else None
+        # Same-title films of another year (Zona lists a 1965 «Марсианин» next to The Martian 2015): drop them
+        # when the TMDB year of the identified title is known and other cards remain.
+        ty = None
+        if tm and tm.get("subtitle"):
+            m = re.match(r"(\d{4})", tm["subtitle"])
+            ty = int(m.group(1)) if m else None
+        ty = ty or (c.get("year") if isinstance(c.get("year"), int) else None)
+        if films and ty:
+            def other_year(f):
+                ys = [int(y) for y in re.findall(r"(?<!\d)((?:19|20)\d\d)(?!\d)", f.get("subtitle") or "")]
+                return bool(ys) and relevant(_cand_name(c), f.get("title")) and all(abs(y - ty) > 1 for y in ys)
+            kept = [f for f in films if not other_year(f)]
+            if kept and len(kept) < len(films):
+                log("descriptive drop other-year", _cand_name(c), ty, len(films) - len(kept))
+                films = kept
         if films:
             if tm and tm.get("imageUrl"):  # fill missing posters from TMDB
                 for f in films:
@@ -1056,6 +1430,11 @@ def answer(text, context=None):
     if not t:
         return "Не расслышал запрос.", []
     max_cards = conf()["max_cards"]
+    # watchlist intents that the app failed to handle locally: never let the planner claim it changed the list
+    li = list_intent(t)
+    if li:
+        log("list intent", li, t)
+        return list_intent_answer(li, context)
     # 0. descriptive search (title forgotten): agent identifies the title, then the usual fast search
     if is_descriptive(t):
         log("descriptive route", t)
@@ -1079,8 +1458,17 @@ def answer(text, context=None):
         cards = tmdb_collection(kind=p["kind"], genres=p["genres"], year=p.get("year"), date_from=p.get("date_from"),
                                 date_to=p.get("date_to"), quality=p["quality"], sort=p["sort"], limit=max_cards)
         return describe_collection(p, len(cards)), cards
+    # 2c. app watchlist lookup «фильм <название>» / «фильм или сериал <название>», possibly misspelled
+    q0 = clean_query(t)
+    if split_type_prefix(q0)[1] != q0.strip() and not coll_phrase and not mood:
+        r = title_lookup(q0, max_cards)
+        if r is not None:
+            log("title lookup route", t)
+            return r
     # 3. title search across apps (short phrases, «найди …»)
     q = clean_query(t)
+    if not coll_phrase and not mood:
+        q = split_type_prefix(q)[1]  # «фильм Матрица» searches providers for «Матрица»
     words = q.split()
     if not coll_phrase and not mood and (FILLER_RE.match(t) or len(words) <= 4):
         films, yts, found_in = apps_search(q)
@@ -1089,6 +1477,11 @@ def answer(text, context=None):
             cards += yts[: max(0, min(4, max_cards - len(cards)))]
         if films:
             return "«%s» есть в приложениях: %s." % (q, ", ".join(x for x in found_in if x != "SmartTube") or ", ".join(found_in)), cards
+        if not films and not cards and len(words) <= 4:
+            r = title_lookup(q, max_cards)  # misspelled bare title: TMDB fuzzy resolution
+            if r is not None:
+                log("title lookup route", t)
+                return r
         if cards:
             return "В приложениях с фильмами «%s» не нашлось, вот ролики с YouTube." % q, cards
         # fall through to the agent (maybe it is not a title)
@@ -1097,7 +1490,7 @@ def answer(text, context=None):
         log("mood route", t)
         return mood_search(t, context)
     # 4. agent planner
-    plan = run_agent(t)
+    plan = run_agent(t, context) if context else run_agent(t)
     kind = plan.get("kind")
     reply = plan.get("reply") or ""
     if kind == "youtube":

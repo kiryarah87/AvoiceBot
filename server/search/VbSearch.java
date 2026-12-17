@@ -367,15 +367,35 @@ public class VbSearch {
     }
   }
 
+  /**
+   * Latched after the first failure. On Android 14 the MediaSessionManager taken
+   * from app_process's system context has a null mService: the media_session
+   * binder was never connected, so getActiveSessions(null) throws
+   * NullPointerException on every poll. Status already falls through to dumpsys.
+   */
+  static volatile boolean sessionApiDown;
+
   /** Active sessions, best first: PLAYING first, then framework order (most recent first). Empty if unavailable. */
   @SuppressWarnings("unchecked")
   static List<Sess> sessions() {
     List<Sess> out = new ArrayList<>();
+    if (sessionApiDown) return out;
     Object ctx = context();
     if (ctx == null) return out;
     try {
       Object msm = call(ctx, "getSystemService", "media_session");
       if (msm == null) return out;
+      Object svc = null;
+      try {
+        java.lang.reflect.Field f = msm.getClass().getDeclaredField("mService");
+        f.setAccessible(true);
+        svc = f.get(msm);
+      } catch (Throwable ignore) {}
+      if (svc == null) {
+        sessionApiDown = true;
+        System.out.println("control: MediaSessionManager.mService is null; using dumpsys");
+        return out;
+      }
       List<Object> list = (List<Object>) call(msm, "getActiveSessions", new Object[]{null});
       if (list == null) return out;
       for (Object c : list) {
@@ -402,7 +422,10 @@ public class VbSearch {
         out.add(s);
       }
     } catch (Throwable e) {
-      System.out.println("control: getActiveSessions failed: " + (e.getCause() != null ? e.getCause() : e));
+      sessionApiDown = true;
+      Throwable c = e.getCause() != null ? e.getCause() : e;
+      System.out.println("control: getActiveSessions unavailable (" + c.getClass().getSimpleName()
+          + "); using dumpsys");
     }
     List<Sess> sorted = new ArrayList<>();
     for (Sess s : out) if (s.playing()) sorted.add(s);

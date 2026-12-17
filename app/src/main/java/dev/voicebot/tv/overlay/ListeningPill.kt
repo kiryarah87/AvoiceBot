@@ -83,15 +83,15 @@ class ListeningPill(service: Context) {
     }
 
     fun hide() {
+        if (!isShown) return
         val view = root
         isShown = false
         meter?.stop()
-        if (view != null) {
-            try {
-                windowManager?.removeView(view)
-            } catch (error: Exception) {
-                Log.w(Logx.TAG, "removeView failed for the pill", error)
-            }
+        if (view == null) return
+        try {
+            windowManager?.removeView(view)
+        } catch (error: Exception) {
+            Log.w(Logx.TAG, "removeView failed for the pill", error)
         }
     }
 

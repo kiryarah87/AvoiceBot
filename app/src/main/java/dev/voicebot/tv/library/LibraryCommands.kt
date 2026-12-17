@@ -97,29 +97,105 @@ internal object LibraryCommands {
         "отложи это в список",
         "хочу посмотреть это",
     )
-    private val destinations = listOf(
+    private val kindWords = setOf(
+        "фильм", "фильма", "сериала", "сериал", "кино", "видео", "ролик",
+        "мультфильм", "мультфильма", "мульт",
+    )
+    private val listVerbs = listOf(
+        "хочу посмотреть",
+        "что у меня",
+        "что в",
+        "добавь",
+        "запомни",
+        "отложи",
+        "убери",
+        "удали",
+        "очисти",
+        "очистить",
+        "покажи",
+        "открой",
+        "какой",
+        "какое",
+        "какая",
+        "какие",
+    )
+    private val showPattern = Regex(
+        """^(?:(?:какой|какое|какая|какие|покажи|открой|что в|что)\s+)?""" +
+            """(?:у меня\s+)?(?:сейчас\s+)?(?:(?:моем|мой|моя|мое)\s+)?(?:сейчас\s+)?""" +
+            """(?:вишлист|список|посмотреть позже)$""",
+    )
+    private val endDestinations = listOf(
         "в список что посмотреть",
+        "список что посмотреть",
         "в что посмотреть",
         "в мой вишлист",
         "в мой список",
+        "во вишлист",
+        "во список",
+        "на вишлист",
+        "на список",
         "в вишлист",
         "в список",
         "на потом",
-    )
-    private val kindWords = setOf("фильм", "сериала", "сериал", "кино", "видео", "ролик")
+        "мой вишлист",
+        "мой список",
+        "посмотреть позже",
+        "что посмотреть",
+        "вишлист",
+        "список",
+    ).sortedByDescending { it.length }
+    private val leadDestinations = listOf(
+        "в список что посмотреть ",
+        "в мой вишлист ",
+        "в мой список ",
+        "в что посмотреть ",
+        "в посмотреть позже ",
+        "во вишлист ",
+        "во список ",
+        "на вишлист ",
+        "на список ",
+        "в вишлист ",
+        "в список ",
+    ).sortedByDescending { it.length }
 
     fun parse(raw: String): LibraryCommand? {
         val text = normalize(raw)
         if (text.isEmpty() || text in playerAlone) return null
         history(text)?.let { return it }
         if (text in pick) return LibraryCommand.Pick
-        if (text in show) return LibraryCommand.Show
+        if (isShow(text)) return LibraryCommand.Show
         if (text in clear) return LibraryCommand.Clear
         if (text in addCurrent) return LibraryCommand.AddCurrent
         removeTitle(text)?.let { return LibraryCommand.Remove(it) }
         watchedTitle(text)?.let { return LibraryCommand.Watched(it) }
         addTitle(text)?.let { return LibraryCommand.Add(it) }
         return null
+    }
+
+    /**
+     * Add, remove, or show, plus a list word, that [parse] still did not understand.
+     * The overlay keeps these on the device.
+     */
+    fun unparsedList(raw: String): Boolean {
+        if (parse(raw) != null) return false
+        val text = normalize(raw)
+        if (text.isEmpty()) return false
+        return hasListVerb(text) && hasListWord(text)
+    }
+
+    private fun isShow(text: String): Boolean {
+        if (text in show) return true
+        return showPattern.matches(text)
+    }
+
+    private fun hasListVerb(text: String): Boolean {
+        return listVerbs.any { verb -> text == verb || text.startsWith("$verb ") }
+    }
+
+    private fun hasListWord(text: String): Boolean {
+        if (text.contains("посмотреть позже")) return true
+        val words = text.split(' ')
+        return words.any { it == "вишлист" || it == "список" || it == "списка" || it == "списке" || it == "списку" }
     }
 
     private fun history(text: String): LibraryCommand? {
@@ -149,8 +225,9 @@ internal object LibraryCommands {
     }
 
     private fun removeTitle(text: String): String? {
-        val match = Regex("""^(?:убери|удали)\s+(.+?)\s+из\s+(?:списка|вишлиста)$""").matchEntire(text)
-            ?: return null
+        val match = Regex(
+            """^(?:убери|удали)\s+(.+?)\s+из\s+(?:списка|список|вишлиста|вишлист)$""",
+        ).matchEntire(text) ?: return null
         return cleanTitle(match.groupValues[1]).ifEmpty { null }
     }
 
@@ -187,9 +264,16 @@ internal object LibraryCommands {
     }
 
     private fun stripDestination(text: String): String? {
-        for (dest in destinations) {
+        for (lead in leadDestinations) {
+            if (text.startsWith(lead)) {
+                return text.removePrefix(lead).trim().ifEmpty { null }
+            }
+        }
+        for (dest in endDestinations) {
             if (text.endsWith(dest) && text.length > dest.length) {
-                return text.removeSuffix(dest).trim()
+                val title = text.removeSuffix(dest).trim().removeSuffix(" в").removeSuffix(" во").removeSuffix(" на").trim()
+                if (title.isEmpty() || title == "в" || title == "во" || title == "на") return null
+                return title
             }
         }
         return null
@@ -209,6 +293,41 @@ internal object LibraryCommands {
                 if (char.isLetterOrDigit()) append(char) else append(' ')
             }
         }
-        return kept.trim().replace(Regex(" +"), " ")
+        return canonicalizeList(kept.trim().replace(Regex(" +"), " "))
     }
+
+    /** Spoken and misheard names of the watchlist, after punctuation has become spaces. */
+    private fun canonicalizeList(text: String): String {
+        if (text.isEmpty()) return text
+        var current = text
+        for (alias in listAliases) {
+            current = replacePhrase(current, alias, "вишлист")
+        }
+        return current
+    }
+
+    private fun replacePhrase(text: String, from: String, to: String): String {
+        val padded = " $text "
+        val needle = " $from "
+        if (!padded.contains(needle)) return text
+        return padded.replace(needle, " $to ").trim().replace(Regex(" +"), " ")
+    }
+
+    private val listAliases = listOf(
+        "watch list",
+        "wish list",
+        "wishlist",
+        "watchlist",
+        "вотчлист",
+        "вотч лист",
+        "виш листе",
+        "виш листа",
+        "виш листу",
+        "виш лист",
+        "вишлисте",
+        "вишлиста",
+        "вишлисту",
+        "вишнист",
+        "вишлис",
+    )
 }

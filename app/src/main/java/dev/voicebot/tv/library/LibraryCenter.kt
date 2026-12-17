@@ -13,7 +13,6 @@ import dev.voicebot.tv.ui.AppSources
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import kotlin.random.Random
 
 /** Watchlist and resume commands. Runs on the main thread except lookups and seeks. */
@@ -36,16 +35,15 @@ internal class LibraryCenter(
         fun beginSearch(text: String)
         fun panelOpen(): Boolean
         fun opened()
+
+        /** The list is empty and the phrase was «что посмотреть». Ask the bridge for a pick. */
+        fun recommend(spoken: String)
     }
 
     private val provider = ProviderSearch(context)
-    private val badges = Executors.newFixedThreadPool(3) { runnable ->
-        Thread(runnable, "voicebot-badge").apply { isDaemon = true }
-    }
     private var pending = emptyList<ResultCard>()
     private var watchedExpanded = false
     private var boardId: String? = null
-    private var boardGen = 0
     private var resumeGen = 0
 
     fun handle(command: LibraryCommand, fromPill: Boolean, spoken: String) {
@@ -109,72 +107,90 @@ internal class LibraryCenter(
 
     fun shutdown() {
         resumeGen += 1
-        boardGen += 1
-        badges.shutdownNow()
     }
 
     private fun add(title: String, fromPill: Boolean, spoken: String) {
         val name = titled(title)
+        val want = LibraryAdd.want(spoken)
+        when (val local = LibraryAdd.pick(name, want, visibleResults(), emptyList())) {
+            is AddChoice.One -> {
+                finishAdd(store.add(fromCard(local.card, name)), fromPill, spoken)
+                return
+            }
+            is AddChoice.Several -> {
+                offer(name, local.cards, spoken)
+                return
+            }
+            AddChoice.None -> Unit
+        }
         if (!provider.canSearch()) {
-            saveNamed(name, null, fromPill, spoken)
+            say(fromPill, spoken, LibraryAdd.missing(name), 2_000L)
             return
         }
         host.beginSearch("Ищу «$name»…")
-        session.replyEditor = { reply -> editAdd(reply, name, fromPill) }
-        val started = session.submitUser(name, spoken)
+        session.replyEditor = { reply -> editAdd(reply, name, want, fromPill) }
+        val started = session.submitUser(LibraryAdd.query(name, want), spoken)
         if (!started) {
             session.replyEditor = null
-            saveNamed(name, null, fromPill, spoken)
+            say(fromPill, spoken, LibraryAdd.missing(name), 2_000L)
         }
     }
 
-    private fun editAdd(reply: ServerReply, name: String, fromPill: Boolean): ReplyEdit {
-        val cards = reply.cards
-        val decision = LibraryRules.decide(
-            name,
-            cards.mapIndexed { index, card -> PickCard(card.title, card.subtitle, index) },
-        )
-        return when (decision) {
-            PickDecision.None -> {
-                val saved = store.add(blank(name))
-                ReplyEdit(
-                    reply.copy(
-                        status = Protocol.STATUS_DONE,
-                        text = if (saved == null) ALREADY else LibraryRules.added(saved.title, saved.year),
-                        cards = emptyList(),
-                        error = null,
-                    ),
-                    hidePanel = fromPill,
-                )
-            }
-            is PickDecision.One -> {
-                val saved = store.add(fromCard(cards[decision.index], name))
-                ReplyEdit(
-                    reply.copy(
-                        status = Protocol.STATUS_DONE,
-                        text = if (saved == null) ALREADY else LibraryRules.added(saved.title, saved.year),
-                        cards = emptyList(),
-                        error = null,
-                    ),
-                    hidePanel = fromPill,
-                )
-            }
-            is PickDecision.Several -> {
-                pending = decision.indexes.mapNotNull { cards.getOrNull(it) }
-                val shown = pending.mapIndexed { index, card ->
-                    card.copy(openUrl = "$SAVE$index")
-                }
+    private fun editAdd(reply: ServerReply, name: String, want: AddWant, fromPill: Boolean): ReplyEdit {
+        return when (val decision = LibraryAdd.pick(name, want, emptyList(), reply.cards)) {
+            is AddChoice.One -> savedReply(reply, store.add(fromCard(decision.card, name)), fromPill)
+            is AddChoice.Several -> {
+                pending = decision.cards
                 ReplyEdit(
                     reply.copy(
                         status = Protocol.STATUS_DONE,
                         text = "Какую «$name» добавить?",
-                        cards = shown,
+                        cards = pending.mapIndexed { index, card -> card.copy(openUrl = "$SAVE$index") },
                         error = null,
                     ),
                     hidePanel = false,
                 )
             }
+            AddChoice.None -> ReplyEdit(
+                reply.copy(
+                    status = Protocol.STATUS_DONE,
+                    text = LibraryAdd.missing(name),
+                    cards = emptyList(),
+                    error = null,
+                ),
+                hidePanel = fromPill,
+            )
         }
+    }
+
+    private fun savedReply(reply: ServerReply, saved: WatchItem?, fromPill: Boolean): ReplyEdit {
+        return ReplyEdit(
+            reply.copy(
+                status = Protocol.STATUS_DONE,
+                text = if (saved == null) ALREADY else LibraryRules.added(saved.title, saved.year),
+                cards = emptyList(),
+                error = null,
+            ),
+            hidePanel = fromPill,
+        )
+    }
+
+    private fun finishAdd(saved: WatchItem?, fromPill: Boolean, spoken: String) {
+        say(fromPill, spoken, if (saved == null) ALREADY else LibraryRules.added(saved.title, saved.year), 1_200L)
+    }
+
+    private fun offer(name: String, cards: List<ResultCard>, spoken: String) {
+        pending = cards
+        host.board(
+            spoken,
+            BOARD_PICK,
+            "Какую «$name» добавить?",
+            cards.mapIndexed { index, card -> card.copy(openUrl = "$SAVE$index") },
+        )
+    }
+
+    private fun visibleResults(): List<ResultCard> {
+        return session.snapshot().lastOrNull { it.role == "bot" && it.cards.isNotEmpty() }?.cards.orEmpty()
     }
 
     private fun savePending(index: Int?) {
@@ -216,13 +232,12 @@ internal class LibraryCenter(
     }
 
     private fun show(spoken: String) {
-        val items = store.items()
-        if (items.isEmpty()) {
-            host.confirm(EMPTY, 2_000L)
+        if (store.items().isEmpty()) {
+            if (LibraryAdd.recommendsWhenEmpty(spoken)) host.recommend(spoken)
+            else host.confirm(EMPTY, 2_000L)
             return
         }
         renderWatch(spoken)
-        refreshBadges()
     }
 
     private fun renderWatch(spoken: String) {
@@ -234,29 +249,6 @@ internal class LibraryCenter(
             LibraryCards.watchBoard(store.items(), watchedExpanded, badgeMap(now)),
         )
         boardId = BOARD_WATCH
-    }
-
-    private fun refreshBadges() {
-        if (!provider.canSearch()) return
-        val now = System.currentTimeMillis()
-        val missing = store.items().filter { store.badge(LibraryRules.normalizeTitle(it.title), now) == null }.take(12)
-        if (missing.isEmpty()) return
-        val gen = ++boardGen
-        missing.forEach { item ->
-            badges.execute {
-                val labels = provider.lookup(item.title, LibraryContext.build(store.items(), store.history()))
-                val own = item.packageName?.let { AppSources.shortName(item.kind, it) }
-                store.saveBadge(
-                    LibraryRules.normalizeTitle(item.title),
-                    (labels + listOfNotNull(own)).distinct(),
-                    System.currentTimeMillis(),
-                )
-                main.post {
-                    if (gen != boardGen || boardId != BOARD_WATCH || !host.panelOpen()) return@post
-                    renderWatch("")
-                }
-            }
-        }
     }
 
     private fun badgeMap(now: Long): Map<String, List<String>> {

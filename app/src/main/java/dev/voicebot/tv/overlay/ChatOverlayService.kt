@@ -32,6 +32,7 @@ import dev.voicebot.tv.R
 import dev.voicebot.tv.SettingsActivity
 import dev.voicebot.tv.VoiceBotApp
 import dev.voicebot.tv.data.SettingsStore
+import dev.voicebot.tv.data.StorageTrim
 import dev.voicebot.tv.debug.DebugCommands
 import dev.voicebot.tv.library.EpisodeCommands
 import dev.voicebot.tv.library.EpisodeRules
@@ -54,9 +55,11 @@ import dev.voicebot.tv.protocol.ProtocolException
 import dev.voicebot.tv.protocol.ResultCard
 import dev.voicebot.tv.session.ChatSession
 import dev.voicebot.tv.speech.SpeechInput
+import dev.voicebot.tv.speech.SpeechRetry
 import dev.voicebot.tv.speech.TriggerTrace
 import dev.voicebot.tv.speech.VoiceRuntime
 import dev.voicebot.tv.ui.ChatPanelController
+import dev.voicebot.tv.ui.PanelTiming
 import dev.voicebot.tv.voice.MicHandoff
 import dev.voicebot.tv.voice.VoiceTriggerActivity
 import java.util.concurrent.Executors
@@ -100,6 +103,11 @@ class ChatOverlayService : Service() {
     private val episodeJobs = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "voicebot-episodes").apply { isDaemon = true }
     }
+    private val houseJobs = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "voicebot-housekeeping").apply { isDaemon = true }
+    }
+    @Volatile
+    private var housekeepingQueued = false
     private val playerControl by lazy { PlayerControl(this) }
     private var sleepStarted = false
     private var episodesScheduled = false
@@ -164,8 +172,13 @@ class ChatOverlayService : Service() {
         ensureChannel()
         watchRequests()
         val action = intent?.action
-        val listen = action == Actions.VOICE ||
-            intent?.getBooleanExtra(Actions.EXTRA_LISTEN, false) == true
+        val replay = ServiceStart.shouldReplay(
+            hasIntent = intent != null,
+            redelivery = (flags and START_FLAG_REDELIVERY) != 0,
+        )
+        val listen = replay && (
+            action == Actions.VOICE || intent?.getBooleanExtra(Actions.EXTRA_LISTEN, false) == true
+            )
         val openChat = intent?.getBooleanExtra(Actions.EXTRA_OPEN_CHAT, false) == true
         val wantMic = listen || microphoneArmed()
         val promoted = enterForeground(wantMic)
@@ -186,7 +199,12 @@ class ChatOverlayService : Service() {
             }
             TriggerTrace.mark("foreground")
         }
-        when (action) {
+        if (!replay) {
+            Log.i(Logx.TAG, "Service restart does not replay a request")
+            prepareWarm()
+            if (!memoryLogged) logMemory(action ?: "restart")
+            refreshDuty()
+        } else when (action) {
             Actions.HIDE -> hideAndMaybeStop()
             Actions.INJECT_USER, Actions.SUBMIT -> submitText(intent?.getStringExtra(Actions.EXTRA_TEXT).orEmpty())
             Actions.INJECT_REPLY -> injectReply(intent ?: return START_STICKY)
@@ -259,6 +277,7 @@ class ChatOverlayService : Service() {
         libraryCenter?.shutdown()
         libraryCenter = null
         episodeJobs.shutdownNow()
+        houseJobs.shutdownNow()
         playerJobs.shutdownNow()
         cancelPillHold()
         pill.hide()
@@ -287,6 +306,10 @@ class ChatOverlayService : Service() {
             }
         }
         speech?.warm()
+        ensureController(view)
+        controller?.prewarm()
+        (application as VoiceBotApp).appCatalog.warmProviders()
+        maybeHousekeep()
         pill.warm()
         pill.onBack = { hidePill() }
         ensureBackground()
@@ -500,7 +523,12 @@ class ChatOverlayService : Service() {
             reportError = { message ->
                 if (gen != pillGen) return@start
                 pill.message(message)
-                pillHold(2_000L, gen)
+                val hold = if (message == getString(R.string.speech_missed)) {
+                    SpeechRetry.SILENCE_HOLD_MS
+                } else {
+                    SpeechRetry.ERROR_HOLD_MS
+                }
+                pillHold(hold, gen)
             },
             onLevel = { level -> if (gen == pillGen) pill.level(level) },
             onReady = { MicHandoff.markSpeechReady() },
@@ -561,6 +589,23 @@ class ChatOverlayService : Service() {
                 }
                 override fun panelOpen(): Boolean = panel != null
                 override fun opened() = hideAndMaybeStop()
+
+                override fun recommend(spoken: String) {
+                    if (pill.isShown) {
+                        searchingWithPill = true
+                        pill.message(getString(R.string.pill_picking))
+                    }
+                    val started = session.submitUser(spoken)
+                    if (!started) {
+                        searchingWithPill = false
+                        if (pill.isShown) {
+                            val reason = session.snapshot().lastOrNull { it.role == "bot" }?.text
+                                ?: getString(R.string.transport_stopped)
+                            pill.message(reason)
+                            pillHold(2_000L, pillGen)
+                        }
+                    }
+                }
             },
         )
         libraryCenter = created
@@ -643,6 +688,7 @@ class ChatOverlayService : Service() {
                 } else {
                     stopPlaybackPoll()
                     if (lastPlayState == "none") presentEpisodes(fromPanel = false)
+                    maybeHousekeep()
                 }
             }
         }
@@ -656,6 +702,37 @@ class ChatOverlayService : Service() {
         }
         pollTask = task
         main.postDelayed(task, delayMs)
+    }
+
+    /**
+     * At most once a day, and only while idle. Playback is checked again off the main thread
+     * before any file is rewritten. Nothing is drawn.
+     */
+    private fun maybeHousekeep() {
+        if (housekeepingQueued || panel != null) return
+        if (StorageTrim.playing(lastPlayState)) return
+        val now = System.currentTimeMillis()
+        if (!StorageTrim.due(SettingsStore.housekeepingAt(this), now)) return
+        housekeepingQueued = true
+        houseJobs.execute {
+            try {
+                val app = application as VoiceBotApp
+                if (!app.isSessionReady() || !app.isLibraryReady()) return@execute
+                val body = try {
+                    playerControl.readStatus()
+                } catch (_: Exception) {
+                    null
+                }
+                if (StorageTrim.playing(body?.state)) return@execute
+                val started = System.currentTimeMillis()
+                if (!StorageTrim.due(SettingsStore.housekeepingAt(this), started)) return@execute
+                val freed = app.sweepStorage(started)
+                SettingsStore.setHousekeepingAt(this, started)
+                Log.i(Logx.TAG, "Housekeeping freed $freed bytes")
+            } finally {
+                housekeepingQueued = false
+            }
+        }
     }
 
     private fun stopPlaybackPoll() {
@@ -721,10 +798,12 @@ class ChatOverlayService : Service() {
             Log.i(Logx.TAG, "addView returned in ${SystemClock.elapsedRealtime() - started}ms")
             windowManager = wm
             panel = view
-            watchFirstFrame(view)
-            ensureController(view)
-            controller?.attach()
+            watchFirstFrame(view, panelWindow = true)
             TriggerTrace.mark("window attached")
+            ensureController(view)
+            val boundAt = SystemClock.elapsedRealtime()
+            controller?.attach()
+            Log.i(Logx.TAG, "Panel content bound in ${SystemClock.elapsedRealtime() - boundAt}ms")
             if (listen) controller?.beginListening() else presentEpisodes(fromPanel = true)
             Log.i(
                 Logx.TAG,
@@ -741,12 +820,15 @@ class ChatOverlayService : Service() {
         }
     }
 
-    private fun watchFirstFrame(view: View) {
+    private fun watchFirstFrame(view: View, panelWindow: Boolean = false) {
         frameLogged = false
         val mark = {
             if (!frameLogged) {
                 frameLogged = true
                 TriggerTrace.mark("first frame drawn")
+                if (panelWindow) {
+                    Log.i(Logx.TAG, PanelTiming.firstFrameLine(TriggerTrace.elapsed()))
+                }
             }
         }
         view.viewTreeObserver.addOnDrawListener(object : ViewTreeObserver.OnDrawListener {
@@ -864,16 +946,26 @@ class ChatOverlayService : Service() {
             refreshDuty()
             return
         }
+        if (LibraryCommands.unparsedList(spoken)) {
+            Log.i(Logx.TAG, "Library command unrecognized")
+            showConfirmation(getString(R.string.list_unparsed), 4_500L)
+            refreshDuty()
+            return
+        }
         val player = PlayerCommands.parse(spoken)
         if (player != null) {
             runPlayer(player, fromPill, spoken)
             return
         }
         cancelHide()
-        if (commands.handle(spoken)) {
+        if (commands.handle(spoken) { forwardPhrase(spoken, fromPill) }) {
             refreshDuty()
             return
         }
+        forwardPhrase(spoken, fromPill)
+    }
+
+    private fun forwardPhrase(spoken: String, fromPill: Boolean) {
         if (fromPill && pill.isShown) {
             searchingWithPill = true
             val mood = MoodPhrases.isMood(spoken)

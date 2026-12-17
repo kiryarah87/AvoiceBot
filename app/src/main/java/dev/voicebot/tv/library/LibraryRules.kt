@@ -38,7 +38,10 @@ internal object LibraryRules {
     const val POLL_MS = 30_000L
 
     private val yearPattern = Regex("""(?:19|20)\d{2}""")
-    private val tmdbPattern = Regex("""tmdb(?:id)?[=:/](\d{2,})""", RegexOption.IGNORE_CASE)
+    private val tmdbPattern = Regex(
+        """(?:tmdb(?:id)?[=:/]|themoviedb\.org/(?:movie|tv)/)(\d{2,})""",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun normalizeTitle(raw: String): String {
         val folded = TextFold.fold(raw)

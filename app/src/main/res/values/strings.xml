@@ -83,6 +83,8 @@
     <string name="speech_error_network">Распознавание не вышло в сеть. Введите текст или повторите.</string>
     <string name="speech_error_timeout">Не услышал речь. Повторите или введите текст.</string>
     <string name="speech_error_nomatch">Речь не распознана. Повторите или введите текст.</string>
+    <string name="speech_missed">Не расслышал</string>
+    <string name="list_unparsed">Не понял команду списка. Скажите: добавь &lt;название&gt; в список</string>
     <string name="speech_error_busy">Распознавание занято. Подождите и повторите.</string>
     <string name="speech_error_language">Язык распознавания недоступен. Введите текст.</string>
     <string name="speech_error_generic">Ошибка распознавания (%1$d). Введите текст.</string>

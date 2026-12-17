@@ -17,6 +17,7 @@ import dev.voicebot.tv.transport.TransportFactory
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 
 data class ReplyEdit(
     val reply: ServerReply,
@@ -45,6 +46,9 @@ class ChatSession(
         private set
 
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
+    private val mirror = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "voicebot-transcript").apply { isDaemon = true }
+    }
     private val requests = PendingRequests()
     private var pendingListener: ((Boolean) -> Unit)? = null
     private var transport: BotTransport? = null
@@ -284,6 +288,23 @@ class ChatSession(
 
     fun snapshot(): List<TranscriptMessage> = transcript.snapshot()
 
+    /** Rewrites the transcript when messages are past 200 or 30 days. Returns bytes freed. */
+    fun trimStored(now: Long): Long {
+        val before = if (transcript.file.isFile) transcript.file.length() else 0L
+        if (!transcript.trim(now)) return 0L
+        val target = externalTranscript
+        if (target != null) {
+            try {
+                target.parentFile?.mkdirs()
+                transcript.file.copyTo(target, overwrite = true)
+            } catch (error: Exception) {
+                log("transcript mirror failed: ${error.message}")
+            }
+        }
+        val after = if (transcript.file.isFile) transcript.file.length() else 0L
+        return (before - after).coerceAtLeast(0L)
+    }
+
     fun debugPaths(): String = mailbox.describe()
 
     fun addListener(listener: () -> Unit) {
@@ -304,11 +325,15 @@ class ChatSession(
 
     private fun mirrorTranscript() {
         val target = externalTranscript ?: return
-        try {
-            target.parentFile?.mkdirs()
-            transcript.file.copyTo(target, overwrite = true)
-        } catch (error: Exception) {
-            log("transcript mirror failed: ${error.message}")
+        val source = transcript.file
+        mirror.execute {
+            try {
+                if (!source.isFile) return@execute
+                target.parentFile?.mkdirs()
+                source.copyTo(target, overwrite = true)
+            } catch (error: Exception) {
+                log("transcript mirror failed: ${error.message}")
+            }
         }
     }
 

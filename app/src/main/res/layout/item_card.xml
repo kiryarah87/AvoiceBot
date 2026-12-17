@@ -68,15 +68,11 @@
             android:textColor="@color/text_secondary"
             android:textSize="12sp" />
 
-        <ProgressBar
+        <dev.voicebot.tv.ui.ThinProgress
             android:id="@+id/watch_progress"
-            style="?android:attr/progressBarStyleHorizontal"
             android:layout_width="match_parent"
             android:layout_height="4dp"
             android:layout_marginTop="4dp"
-            android:max="100"
-            android:progress="0"
-            android:progressTint="@color/section"
             android:visibility="gone" />
     </LinearLayout>
 

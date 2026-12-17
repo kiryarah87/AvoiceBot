@@ -39,7 +39,12 @@ class SpeechInput(private val context: Context) {
     private var onLevelCb: (Float) -> Unit = {}
     private var onReadyCb: () -> Unit = {}
     private var onEndCb: () -> Unit = {}
+    private var freshUsed = false
+    private var hopped = false
+    private var lastPartial = ""
     private val retry = Runnable { runAttempt(attemptIndex) }
+    private val attemptCap = Runnable { onAttemptCap() }
+    private val resultGrace = Runnable { onSpeechEndedWithoutResult() }
 
     var isListening: Boolean = false
         private set
@@ -76,6 +81,8 @@ class SpeechInput(private val context: Context) {
             "SpeechRecognizer must be used on the main thread"
         }
         main.removeCallbacks(retry)
+        main.removeCallbacks(attemptCap)
+        main.removeCallbacks(resultGrace)
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Log.w(
                 Logx.TAG,
@@ -92,6 +99,9 @@ class SpeechInput(private val context: Context) {
         onReadyCb = onReady
         onEndCb = onEnd
         if (needsFresh || isListening) retire()
+        freshUsed = false
+        hopped = false
+        lastPartial = ""
         attempts = plan()
         attemptIndex = 0
         sessionGen = ++generation
@@ -106,9 +116,13 @@ class SpeechInput(private val context: Context) {
     fun stop() {
         if (!isListening && attemptIndex == 0) {
             main.removeCallbacks(retry)
+            main.removeCallbacks(attemptCap)
+            main.removeCallbacks(resultGrace)
             return
         }
         main.removeCallbacks(retry)
+        main.removeCallbacks(attemptCap)
+        main.removeCallbacks(resultGrace)
         generation += 1
         liveToken += 1
         needsFresh = recognizer != null
@@ -122,6 +136,8 @@ class SpeechInput(private val context: Context) {
 
     fun destroy() {
         main.removeCallbacks(retry)
+        main.removeCallbacks(attemptCap)
+        main.removeCallbacks(resultGrace)
         generation += 1
         setListening(false)
         val current = recognizer ?: return
@@ -164,7 +180,10 @@ class SpeechInput(private val context: Context) {
         created.setRecognitionListener(listener(attempt, sessionGen, token))
         if (!listen(created, recognizeIntent(attempt.preferOffline))) {
             advance(attempt, token, SpeechErrors.CLIENT, "startListening failed")
+            return
         }
+        main.removeCallbacks(attemptCap)
+        main.postDelayed(attemptCap, SpeechRetry.ATTEMPT_LIMIT_MS)
     }
 
     private fun listener(attempt: RecognizerRoute.Attempt, session: Int, token: Int) = object : RecognitionListener {
@@ -190,6 +209,9 @@ class SpeechInput(private val context: Context) {
         override fun onEndOfSpeech() {
             if (session != generation) return
             onEndCb()
+            main.removeCallbacks(attemptCap)
+            main.removeCallbacks(resultGrace)
+            main.postDelayed(resultGrace, SpeechRetry.RESULT_GRACE_MS)
         }
 
         override fun onError(error: Int) {
@@ -207,6 +229,8 @@ class SpeechInput(private val context: Context) {
 
         override fun onResults(results: Bundle?) {
             if (session != generation) return
+            main.removeCallbacks(attemptCap)
+            main.removeCallbacks(resultGrace)
             val text = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()
@@ -214,8 +238,14 @@ class SpeechInput(private val context: Context) {
                 .orEmpty()
             setListening(false)
             if (text.isEmpty()) {
-                Log.w(Logx.TAG, "SpeechRecognizer returned an empty result. Text input remains available.")
-                onErrorCb(context.getString(R.string.speech_error_nomatch))
+                val heard = lastPartial.trim()
+                if (heard.isNotEmpty()) {
+                    Log.i(Logx.TAG, "SpeechRecognizer final from partial length=${heard.length} component=${attempt.id}")
+                    onFinalCb(heard)
+                } else {
+                    Log.w(Logx.TAG, "SpeechRecognizer returned an empty result. Text input remains available.")
+                    onErrorCb(context.getString(R.string.speech_missed))
+                }
             } else {
                 Log.i(Logx.TAG, "SpeechRecognizer final length=${text.length} component=${attempt.id}")
                 onFinalCb(text)
@@ -229,7 +259,10 @@ class SpeechInput(private val context: Context) {
                 ?.firstOrNull()
                 ?.trim()
                 .orEmpty()
-            if (text.isNotEmpty()) onPartialCb(text)
+            if (text.isNotEmpty()) {
+                lastPartial = text
+                onPartialCb(text)
+            }
         }
 
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
@@ -238,10 +271,28 @@ class SpeechInput(private val context: Context) {
     private fun advance(failed: RecognizerRoute.Attempt, token: Int, error: Int, name: String) {
         if (token != liveToken || sessionGen != generation) return
         liveToken += 1
+        main.removeCallbacks(attemptCap)
+        main.removeCallbacks(retry)
+        main.removeCallbacks(resultGrace)
+        if (SpeechRetry.silence(error)) {
+            cancelListening()
+            setListening(false)
+            onErrorCb(context.getString(R.string.speech_missed))
+            return
+        }
+        if (SpeechRetry.recreate(error, freshUsed)) {
+            freshUsed = true
+            discardRecognizer()
+            Log.w(Logx.TAG, "SpeechRecognizer recreating after $name on ${failed.id}")
+            main.postDelayed(retry, SpeechRetry.FRESH_DELAY_MS)
+            return
+        }
         val next = attemptIndex + 1
-        if (RecognizerRoute.shouldAdvance(error) && next < attempts.size) {
+        if (SpeechRetry.hop(error) && !hopped && next < attempts.size) {
+            hopped = true
             val upcoming = attempts[next]
             attemptIndex = next
+            discardRecognizer()
             Log.w(
                 Logx.TAG,
                 "SpeechRecognizer retry in ${upcoming.delayBeforeMs}ms " +
@@ -250,8 +301,69 @@ class SpeechInput(private val context: Context) {
             main.postDelayed(retry, upcoming.delayBeforeMs)
             return
         }
+        discardRecognizer()
         setListening(false)
         onErrorCb(messageFor(error))
+    }
+
+    private fun onAttemptCap() {
+        if (sessionGen != generation || !isListening) return
+        val attempt = attempts.getOrNull(attemptIndex) ?: return
+        Log.w(
+            Logx.TAG,
+            "SpeechRecognizer no result in ${SpeechRetry.ATTEMPT_LIMIT_MS}ms component=${attempt.id}",
+        )
+        val heard = lastPartial.trim()
+        if (heard.isNotEmpty()) {
+            deliverHeard(heard)
+            return
+        }
+        advance(attempt, liveToken, SpeechErrors.SPEECH_TIMEOUT, "attempt-cap")
+    }
+
+    private fun onSpeechEndedWithoutResult() {
+        if (sessionGen != generation || !isListening) return
+        val attempt = attempts.getOrNull(attemptIndex) ?: return
+        Log.i(Logx.TAG, "SpeechRecognizer end of speech without a result component=${attempt.id}")
+        val heard = lastPartial.trim()
+        if (heard.isNotEmpty()) {
+            deliverHeard(heard)
+            return
+        }
+        advance(attempt, liveToken, SpeechErrors.NO_MATCH, "end-of-speech")
+    }
+
+    /** Keeps the bound recognizer and submits the words already heard. */
+    private fun deliverHeard(text: String) {
+        liveToken += 1
+        main.removeCallbacks(attemptCap)
+        main.removeCallbacks(retry)
+        main.removeCallbacks(resultGrace)
+        cancelListening()
+        setListening(false)
+        onFinalCb(text)
+    }
+
+    private fun cancelListening() {
+        val current = recognizer ?: return
+        try {
+            current.cancel()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun discardRecognizer() {
+        val current = recognizer ?: return
+        recognizer = null
+        boundChoice = null
+        try {
+            current.cancel()
+        } catch (_: Exception) {
+        }
+        try {
+            current.destroy()
+        } catch (_: Exception) {
+        }
     }
 
     private fun listen(created: SpeechRecognizer, intent: Intent): Boolean {
@@ -329,6 +441,8 @@ class SpeechInput(private val context: Context) {
 
     private fun retire() {
         main.removeCallbacks(retry)
+        main.removeCallbacks(attemptCap)
+        main.removeCallbacks(resultGrace)
         generation += 1
         needsFresh = false
         setListening(false)

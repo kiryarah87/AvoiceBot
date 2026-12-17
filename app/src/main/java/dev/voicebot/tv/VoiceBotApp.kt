@@ -67,6 +67,16 @@ class VoiceBotApp : Application() {
 
     fun isLibraryReady(): Boolean = ::library.isInitialized
 
+    /** Chat transcript, watch history past 180 days, and the poster disk cache. No UI. */
+    fun sweepStorage(now: Long): Long {
+        if (!::imageLoader.isInitialized) return 0L
+        var freed = 0L
+        if (isSessionReady()) freed += session.trimStored(now)
+        if (isLibraryReady()) freed += library.dropOldHistory(now)
+        freed += imageLoader.sweepDisk(cacheDir, now)
+        return freed
+    }
+
     override fun onCreate() {
         super.onCreate()
         appCatalog = AppCatalog(this)
@@ -130,7 +140,7 @@ class VoiceBotApp : Application() {
         val external = getExternalFilesDir(null)?.let { File(it, "voicebot") }
         val transcript = TranscriptStore(File(internal, DebugMailbox.TRANSCRIPT), log)
         val mailbox = DebugMailbox(internal, external, log)
-        imageLoader = ImageLoader()
+        imageLoader = ImageLoader(cacheDir)
         session = ChatSession(
             context = this,
             transcript = transcript,
@@ -147,6 +157,7 @@ class VoiceBotApp : Application() {
             playbackKick?.invoke()
         }
         session.start()
+        appCatalog.warmProviders()
         SpeechInput.probe(this)
         Log.i(Logx.TAG, "voiceBot started. ${mailbox.describe()}")
     }

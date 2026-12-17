@@ -14,9 +14,12 @@ internal object TriggerTrace {
     }
 
     fun mark(stage: String) {
-        val now = SystemClock.elapsedRealtime()
-        val delta = if (origin == 0L) -1L else now - origin
-        log(stage, delta)
+        log(stage, elapsed())
+    }
+
+    fun elapsed(): Long {
+        if (origin == 0L) return -1L
+        return SystemClock.elapsedRealtime() - origin
     }
 
     private fun log(stage: String, deltaMs: Long) {

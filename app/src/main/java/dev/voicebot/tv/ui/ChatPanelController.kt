@@ -1,8 +1,9 @@
 package dev.voicebot.tv.ui
 
-import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Rect
-import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.KeyEvent
@@ -52,9 +53,19 @@ class ChatPanelController(
 
     private val binding = ViewChatPanelBinding.bind(root)
     private val speech = speech ?: SpeechInput(root.context)
+    private val main = Handler(Looper.getMainLooper())
+    private val appIcons = AppIcons(root.context)
     private val cards = mutableListOf<View>()
     private val actionViews = mutableListOf<View>()
+    private val cardPool = ArrayDeque<ItemCardBinding>()
+    private val scrollGate = PanelScroll()
+    private var scrollTask: Runnable? = null
     private var attached = false
+    private var fillGen = 0
+    private var fill: Fill? = null
+    private var filling: List<TranscriptMessage>? = null
+    private var fillingInterim: InterimReply? = null
+    private var warming = false
     private var wired = false
     private var rendered: List<TranscriptMessage>? = null
     private var renderedInterim: InterimReply? = null
@@ -112,8 +123,19 @@ class ChatPanelController(
 
     /** Drops the recognizer. The overlay service does not call this when it only hides the panel. */
     fun release() {
+        warming = false
         detach()
         speech.destroy()
+    }
+
+    /**
+     * Inflates a pool of card rows while the service is warm, a couple per turn,
+     * so opening a result rebinds text instead of parsing layouts.
+     */
+    fun prewarm() {
+        if (warming) return
+        warming = true
+        main.post { warmStep() }
     }
 
     fun focusMic() {
@@ -121,7 +143,8 @@ class ChatPanelController(
     }
 
     fun focusFirstCard() {
-        cards.firstOrNull()?.requestFocus()
+        if (fill != null) return
+        focusShown(firstCardOfLatestAnswer())
     }
 
     fun activeCard(): ResultCard? {
@@ -189,19 +212,358 @@ class ChatPanelController(
         renderStatus()
         val messages = session.snapshot().takeLast(50)
         val interim = session.interim
-        if (messages == rendered && interim == renderedInterim) return
-        val previousSize = rendered?.size ?: 0
+        if (fill == null && messages == rendered && interim == renderedInterim) return
+        if (fill != null && messages == filling) {
+            fillingInterim = interim
+            fill?.interim = interim
+            return
+        }
+        if (messages == filling && interim == fillingInterim) return
+        if (fill == null && rendered != null && messages == rendered) {
+            paintInterim(interim)
+            renderedInterim = interim
+            return
+        }
+        val previous = if (fill == null) rendered else null
+        val previousSize = previous?.size ?: 0
         val keepFieldFocus = binding.inputField.hasFocus()
-        val focusTarget = rebuild(messages, interim)
-        rendered = messages
-        renderedInterim = interim
         val added = messages.size > previousSize
         val last = messages.lastOrNull()
         val libraryBoard = last?.id?.startsWith("library-") == true
-        if ((added || libraryBoard) && last?.role == "bot" && last.cards.isNotEmpty() && !keepFieldFocus && !speech.isListening) {
-            focusTarget?.requestFocus()
+        val focus = (added || libraryBoard) &&
+            last?.role == "bot" &&
+            last.cards.isNotEmpty() &&
+            !keepFieldFocus &&
+            !speech.isListening
+        startFill(messages, interim, focus)
+    }
+
+    /**
+     * Binds on a later main-thread turn, newest message first, a few cards at a time.
+     * Running this inside [attach] is what kept the first frame behind the whole transcript.
+     */
+    private fun startFill(messages: List<TranscriptMessage>, interim: InterimReply?, focus: Boolean) {
+        val appending = fill == null && canAppend(rendered, renderedInterim, messages, interim)
+        val jobs = if (appending) {
+            val previous = rendered.orEmpty()
+            PanelBind.chronological(
+                messages.subList(previous.size, messages.size).map { visibleCards(it).size },
+                previous.size,
+            )
+        } else {
+            PanelBind.slices(messages.map { visibleCards(it).size })
         }
+        val token = ++fillGen
+        filling = messages
+        fillingInterim = interim
+        val job = Fill(
+            token = token,
+            messages = messages,
+            interim = interim,
+            jobs = jobs,
+            mode = if (appending) PanelBind.Mode.APPEND else PanelBind.Mode.REBUILD,
+            focus = focus,
+        )
+        fill = job
+        main.post { beginFill(job) }
+    }
+
+    private fun beginFill(job: Fill) {
+        if (job.token != fillGen || !attached) return
+        if (job.mode == PanelBind.Mode.REBUILD) {
+            cancelScroll()
+            harvest(binding.messageContainer)
+            clearImages(binding.messageContainer)
+            binding.messageContainer.removeAllViews()
+            cards.clear()
+            actionViews.clear()
+            cancelScroll()
+            binding.messageScroll.prepareForOpen()
+            placeAnchor(job)
+        }
+        if (job.jobs.isEmpty()) {
+            finishFill(job)
+        } else {
+            step(job)
+        }
+    }
+
+    private fun step(job: Fill) {
+        if (job.token != fillGen || !attached) return
+        val slice = job.jobs[job.index]
+        bindSlice(job, slice)
+        reindexCards()
+        updateFocusChain()
+        val next = job.jobs.getOrNull(job.index + 1)
+        job.index += 1
+        val newestFinished = slice.messageIndex == job.messages.lastIndex &&
+            (next == null || next.messageIndex != slice.messageIndex)
+        if (job.focus && !job.didFocus && newestFinished) {
+            job.didFocus = true
+            focusShown(job.focusTarget)
+            scheduleFit()
+        }
+        if (job.index >= job.jobs.size) {
+            finishFill(job)
+        } else {
+            main.post { step(job) }
+        }
+    }
+
+    private fun finishFill(job: Fill) {
+        if (job.token != fillGen || !attached) return
+        if (job.messages.isEmpty()) {
+            showEmpty()
+        } else if (job.interim != null) {
+            paintInterim(job.interim)
+        } else {
+            dropInterimRow()
+        }
+        reindexCards()
+        updateFocusChain()
+        rendered = job.messages
+        renderedInterim = job.interim
+        filling = null
+        fillingInterim = null
+        fill = null
+        if (fillGen == job.token) fillGen = 0
+        if (job.focus && !job.didFocus) {
+            focusShown(job.focusTarget ?: firstCardOfLatestAnswer())
+        }
+        binding.messageScroll.settle()
         scheduleFit()
+    }
+
+    private fun bindSlice(job: Fill, slice: PanelBind.Slice) {
+        val message = job.messages[slice.messageIndex]
+        val older = job.mode == PanelBind.Mode.REBUILD && slice.messageIndex != job.messages.lastIndex
+        if (message.role == "user") {
+            if (slice.messageIndex !in job.placed) {
+                val row = ItemMessageUserBinding.inflate(
+                    LayoutInflater.from(binding.root.context),
+                    binding.messageContainer,
+                    false,
+                )
+                row.messageText.text = message.text
+                place(row.root, older)
+                job.placed += slice.messageIndex
+                pinIfAnchor(job, slice.messageIndex, row.root)
+            }
+            return
+        }
+        val row = ensureBot(job, slice.messageIndex, message, older)
+        val shown = visibleCards(message)
+        if (shown.isEmpty()) return
+        if (slice.cardFrom == 0) {
+            row.resultsLabel.visibility = View.VISIBLE
+            row.resultsLabel.text = resultsTitle(binding.root.context, message.id)
+            row.cardList.visibility = View.VISIBLE
+        }
+        val context = binding.root.context
+        var cursor = slice.cardFrom
+        while (cursor < slice.cardUntil && cursor < shown.size) {
+            val card = shown[cursor]
+            if (card.type == "action") {
+                val line = actionLine(job, slice.messageIndex, row, cursor, shown)
+                while (cursor < slice.cardUntil && cursor < shown.size && shown[cursor].type == "action") {
+                    val icon = addAction(context, shown[cursor])
+                    line.addView(icon)
+                    if (slice.messageIndex == job.messages.lastIndex && job.focusTarget == null) {
+                        job.focusTarget = icon
+                    }
+                    cursor += 1
+                }
+            } else {
+                job.actionLine = null
+                val view = if (card.type == "section") {
+                    addSection(context, card).also { row.cardList.addView(it) }
+                } else {
+                    addCard(row.cardList, card)
+                }
+                if (slice.messageIndex == job.messages.lastIndex && job.focusTarget == null) {
+                    job.focusTarget = view
+                }
+                cursor += 1
+            }
+        }
+    }
+
+    private fun ensureBot(
+        job: Fill,
+        index: Int,
+        message: TranscriptMessage,
+        older: Boolean,
+    ): ItemMessageBotBinding {
+        job.botRows[index]?.let { return it }
+        val row = ItemMessageBotBinding.inflate(
+            LayoutInflater.from(binding.root.context),
+            binding.messageContainer,
+            false,
+        )
+        if (message.text.isBlank()) {
+            row.messageText.visibility = View.GONE
+        } else {
+            row.messageText.text = message.text
+        }
+        row.botLabel.visibility = if (message.text.isBlank() && message.cards.isEmpty()) {
+            View.GONE
+        } else {
+            View.VISIBLE
+        }
+        row.pendingSpinner.visibility = View.GONE
+        row.resultsLabel.visibility = View.GONE
+        row.cardList.visibility = View.GONE
+        place(row.root, older)
+        job.botRows[index] = row
+        job.placed += index
+        pinIfAnchor(job, index, row.root)
+        return row
+    }
+
+    /** The latest user line is created before older history, so the first content frame is that request. */
+    private fun placeAnchor(job: Fill) {
+        val index = TranscriptScroll.anchorIndex(job.messages.map { it.role })
+        val message = job.messages.getOrNull(index) ?: return
+        if (message.role != "user" || index in job.placed) return
+        val row = ItemMessageUserBinding.inflate(
+            LayoutInflater.from(binding.root.context),
+            binding.messageContainer,
+            false,
+        )
+        row.messageText.text = message.text
+        place(row.root, atTop = false)
+        job.placed += index
+        binding.messageScroll.pin(row.root)
+    }
+
+    private fun pinIfAnchor(job: Fill, index: Int, view: View) {
+        if (index != TranscriptScroll.anchorIndex(job.messages.map { it.role })) return
+        val scroll = binding.messageScroll
+        if (job.mode == PanelBind.Mode.REBUILD || !scroll.isSettled() || scroll.isNearBottom()) {
+            scroll.pin(view)
+        }
+    }
+
+    private fun firstCardOfLatestAnswer(): View? {
+        val container = binding.messageContainer
+        for (index in container.childCount - 1 downTo 0) {
+            val child = container.getChildAt(index)
+            if (child.tag == INTERIM) continue
+            val card = firstFocusableCard(child)
+            if (card != null) return card
+        }
+        return null
+    }
+
+    private fun firstFocusableCard(view: View): View? {
+        if (view.tag is ResultCard && view.isFocusable) return view
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) {
+                val found = firstFocusableCard(view.getChildAt(index))
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    private fun place(view: View, atTop: Boolean) {
+        val container = binding.messageContainer
+        if (atTop) {
+            container.addView(view, 0)
+            return
+        }
+        val interimAt = indexOfInterim()
+        if (interimAt >= 0) container.addView(view, interimAt) else container.addView(view)
+    }
+
+    private fun indexOfInterim(): Int {
+        val container = binding.messageContainer
+        for (index in 0 until container.childCount) {
+            if (container.getChildAt(index).tag == INTERIM) return index
+        }
+        return -1
+    }
+
+    private fun actionLine(
+        job: Fill,
+        messageIndex: Int,
+        row: ItemMessageBotBinding,
+        cursor: Int,
+        shown: List<ResultCard>,
+    ): LinearLayout {
+        val existing = job.actionLine
+        if (existing != null && job.actionMessage == messageIndex && cursor > 0 && shown[cursor - 1].type == "action") {
+            return existing
+        }
+        val line = LinearLayout(row.root.context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        row.cardList.addView(line)
+        job.actionLine = line
+        job.actionMessage = messageIndex
+        return line
+    }
+
+    private fun visibleCards(message: TranscriptMessage): List<ResultCard> {
+        if (message.role == "user") return emptyList()
+        val limit = if (message.id.startsWith("library-")) 40 else CardLayout.MAX_RESULTS
+        return message.cards.take(limit)
+    }
+
+    private fun reindexCards() {
+        cards.clear()
+        collectCards(binding.messageContainer)
+    }
+
+    private fun collectCards(view: View) {
+        if (view.tag is ResultCard && view.isFocusable) cards += view
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) collectCards(view.getChildAt(index))
+        }
+    }
+
+    private fun showEmpty() {
+        val context = binding.root.context
+        val empty = android.widget.TextView(context).apply {
+            text = context.getString(R.string.empty_chat)
+            setTextColor(context.getColor(R.color.text_secondary))
+            textSize = 15f
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        binding.messageContainer.addView(empty)
+    }
+
+    private fun warmStep() {
+        if (!warming) return
+        if (fill != null) {
+            main.post { warmStep() }
+            return
+        }
+        val inflater = LayoutInflater.from(binding.root.context)
+        var made = 0
+        while (cardPool.size < PanelBind.POOL_TARGET && made < PanelBind.WARM_PER_TURN) {
+            cardPool += ItemCardBinding.inflate(inflater, binding.messageContainer, false)
+            made += 1
+        }
+        if (cardPool.size < PanelBind.POOL_TARGET) main.post { warmStep() }
+    }
+
+    private fun obtainCard(parent: LinearLayout): ItemCardBinding {
+        val pooled = cardPool.removeFirstOrNull()
+        if (pooled != null) {
+            (pooled.root.parent as? ViewGroup)?.removeView(pooled.root)
+            parent.addView(pooled.root)
+            return pooled
+        }
+        return ItemCardBinding.inflate(LayoutInflater.from(parent.context), parent, true)
+    }
+
+    private fun cancelFill() {
+        fillGen += 1
+        fill = null
+        filling = null
+        fillingInterim = null
     }
 
     private fun renderStatus() {
@@ -221,91 +583,51 @@ class ChatPanelController(
         }
     }
 
-    private fun rebuild(messages: List<TranscriptMessage>, interim: InterimReply?): View? {
-        val context = binding.root.context
-        binding.messageContainer.removeAllViews()
-        cards.clear()
-        if (messages.isEmpty()) {
-            val empty = android.widget.TextView(context).apply {
-                text = context.getString(R.string.empty_chat)
-                setTextColor(context.getColor(R.color.text_secondary))
-                textSize = 15f
-                setPadding(0, dp(4), 0, dp(4))
-            }
-            binding.messageContainer.addView(empty)
-            updateFocusChain()
-            return null
-        }
-        var newestCard: View? = null
-        val inflater = LayoutInflater.from(context)
-        messages.forEachIndexed { index, message ->
-            if (message.role == "user") {
-                val row = ItemMessageUserBinding.inflate(inflater, binding.messageContainer, true)
-                row.messageText.text = message.text
-            } else {
-                val row = ItemMessageBotBinding.inflate(inflater, binding.messageContainer, true)
-                if (message.text.isBlank()) {
-                    row.messageText.visibility = View.GONE
-                } else {
-                    row.messageText.text = message.text
-                }
-                row.botLabel.visibility = if (message.text.isBlank() && message.cards.isEmpty()) {
-                    View.GONE
-                } else {
-                    View.VISIBLE
-                }
-                val limit = if (message.id.startsWith("library-")) 40 else CardLayout.MAX_RESULTS
-                val shown = message.cards.take(limit)
-                row.pendingSpinner.visibility = View.GONE
-                if (shown.isEmpty()) {
-                    row.resultsLabel.visibility = View.GONE
-                    row.cardList.visibility = View.GONE
-                } else {
-                    row.resultsLabel.visibility = View.VISIBLE
-                    row.resultsLabel.text = resultsTitle(context, message.id)
-                    row.cardList.visibility = View.VISIBLE
-                    var cursor = 0
-                    while (cursor < shown.size) {
-                        val card = shown[cursor]
-                        if (card.type == "action") {
-                            val line = LinearLayout(context).apply {
-                                orientation = LinearLayout.HORIZONTAL
-                                gravity = android.view.Gravity.CENTER_VERTICAL
-                            }
-                            while (cursor < shown.size && shown[cursor].type == "action") {
-                                val icon = addAction(context, shown[cursor])
-                                line.addView(icon)
-                                cards += icon
-                                if (index == messages.lastIndex && newestCard == null) newestCard = icon
-                                cursor += 1
-                            }
-                            row.cardList.addView(line)
-                        } else {
-                            val view = if (card.type == "section") addSection(context, card) else addCard(inflater, row.cardList, card)
-                            if (card.type == "section") row.cardList.addView(view)
-                            cards += view
-                            if (index == messages.lastIndex && newestCard == null) newestCard = view
-                            cursor += 1
-                        }
-                    }
-                }
-            }
-        }
-        if (interim != null) {
-            val row = ItemMessageBotBinding.inflate(inflater, binding.messageContainer, true)
-            row.messageText.text = interim.text
-            row.messageText.visibility = View.VISIBLE
-            row.botLabel.visibility = View.VISIBLE
-            row.pendingSpinner.visibility = View.VISIBLE
-            row.resultsLabel.visibility = View.GONE
-            row.cardList.visibility = View.GONE
-        }
-        updateFocusChain()
-        return newestCard
+    private fun canAppend(
+        previous: List<TranscriptMessage>?,
+        previousInterim: InterimReply?,
+        next: List<TranscriptMessage>,
+        nextInterim: InterimReply?,
+    ): Boolean {
+        if (previousInterim != null || nextInterim != null) return false
+        if (previous.isNullOrEmpty() || next.size <= previous.size) return false
+        return next.subList(0, previous.size) == previous
     }
 
-    private fun addCard(inflater: LayoutInflater, parent: LinearLayout, card: ResultCard): View {
-        val row = ItemCardBinding.inflate(inflater, parent, true)
+    private fun paintInterim(interim: InterimReply?) {
+        if (interim == null) {
+            dropInterimRow()
+            return
+        }
+        val container = binding.messageContainer
+        val last = if (container.childCount > 0) container.getChildAt(container.childCount - 1) else null
+        val row = if (last?.tag == INTERIM) {
+            ItemMessageBotBinding.bind(last)
+        } else {
+            ItemMessageBotBinding.inflate(LayoutInflater.from(container.context), container, true).also {
+                it.root.tag = INTERIM
+            }
+        }
+        row.messageText.text = interim.text
+        row.messageText.visibility = View.VISIBLE
+        row.botLabel.visibility = View.VISIBLE
+        row.pendingSpinner.visibility = View.VISIBLE
+        row.resultsLabel.visibility = View.GONE
+        row.cardList.visibility = View.GONE
+        binding.messageScroll.post {
+            if (attached) binding.messageScroll.followGrowth()
+        }
+    }
+
+    private fun dropInterimRow() {
+        val container = binding.messageContainer
+        if (container.childCount == 0) return
+        val last = container.getChildAt(container.childCount - 1)
+        if (last.tag == INTERIM) container.removeView(last)
+    }
+
+    private fun addCard(parent: LinearLayout, card: ResultCard): View {
+        val row = obtainCard(parent)
         val context = parent.context
         row.cardTitle.text = card.title
         row.cardSubtitle.text = card.subtitle.orEmpty()
@@ -318,7 +640,7 @@ class ChatPanelController(
         row.root.id = View.generateViewId()
         row.root.setOnClickListener { openCard(card) }
         row.root.setOnFocusChangeListener { view, hasFocus ->
-            if (hasFocus) scrollIntoView(view)
+            if (hasFocus && !binding.messageScroll.isPinning()) scrollIntoView(view)
         }
         val progress = query(card.openUrl, "p")?.toIntOrNull()
         if (progress != null) {
@@ -365,13 +687,10 @@ class ChatPanelController(
         size(row.posterWell, posterW, posterH)
         showFallback(row, null)
         if (card.type.equals("app", ignoreCase = true)) {
-            val icon = card.sourcePackage?.let { loadIcon(it) }
-            if (icon != null) {
-                row.poster.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-                row.poster.setImageDrawable(icon)
-                row.posterFallback.visibility = View.GONE
-            } else {
-                showFallback(row, card.title)
+            showFallback(row, card.title)
+            val pkg = card.sourcePackage
+            if (pkg != null) {
+                applyAppPoster(row, card, pkg)
             }
             return row.root
         }
@@ -379,7 +698,7 @@ class ChatPanelController(
         if (resolved != null) {
             row.poster.tag = resolved
             imageLoader.load(resolved, posterW, posterH) { bitmap ->
-                if (row.poster.tag != resolved) return@load
+                if (row.poster.tag != resolved || !row.root.isAttachedToWindow) return@load
                 if (bitmap != null) {
                     row.poster.scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
                     row.poster.setImageBitmap(bitmap)
@@ -395,34 +714,86 @@ class ChatPanelController(
     }
 
     private fun bindSource(row: ItemCardBinding, card: ResultCard, label: String) {
-        val icon = AppSources.packageName(card)?.let { loadIcon(it) }
-        if (icon != null) {
-            row.sourceIcon.setImageDrawable(icon)
-            row.sourceIcon.visibility = View.VISIBLE
-            row.sourceIcon.contentDescription = label
-            row.sourceName.visibility = View.GONE
-        } else {
-            row.sourceIcon.visibility = View.GONE
-            row.sourceName.visibility = View.VISIBLE
-            row.sourceName.text = label
+        row.sourceName.text = label
+        row.sourceIcon.setImageDrawable(null)
+        row.sourceIcon.visibility = View.GONE
+        row.sourceName.visibility = View.VISIBLE
+        val pkg = AppSources.packageName(card) ?: return
+        val apply: (Bitmap?) -> Unit = { bitmap ->
+            if (bitmap != null && row.root.tag == card && row.root.isAttachedToWindow) {
+                row.sourceIcon.setImageBitmap(bitmap)
+                row.sourceIcon.visibility = View.VISIBLE
+                row.sourceIcon.contentDescription = label
+                row.sourceName.visibility = View.GONE
+            }
         }
+        val cached = appIcons.peek(pkg)
+        if (cached != null) apply(cached) else appIcons.load(pkg, apply)
     }
 
-    private fun loadIcon(packageName: String): Drawable? {
-        val manager = binding.root.context.packageManager
-        return try {
-            manager.getApplicationIcon(packageName)
-        } catch (_: PackageManager.NameNotFoundException) {
-            null
+    private fun applyAppPoster(row: ItemCardBinding, card: ResultCard, packageName: String) {
+        val apply: (Bitmap?) -> Unit = { bitmap ->
+            if (bitmap != null && row.root.tag == card && row.root.isAttachedToWindow) {
+                row.poster.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                row.poster.setImageBitmap(bitmap)
+                row.posterFallback.visibility = View.GONE
+            }
         }
+        val cached = appIcons.peek(packageName)
+        if (cached != null) apply(cached) else appIcons.load(packageName, apply)
     }
 
     private fun releasePosters() {
+        cancelFill()
+        cancelScroll()
+        harvest(binding.messageContainer)
         clearImages(binding.messageContainer)
         binding.messageContainer.removeAllViews()
         cards.clear()
         actionViews.clear()
         rendered = null
+        renderedInterim = null
+    }
+
+    private fun harvest(view: View) {
+        if (view is ViewGroup) {
+            for (index in view.childCount - 1 downTo 0) harvest(view.getChildAt(index))
+        }
+        if (!isCardRoot(view)) return
+        val row = ItemCardBinding.bind(view)
+        resetCard(row)
+        if (cardPool.size < PanelBind.POOL_TARGET) cardPool += row
+    }
+
+    private fun isCardRoot(view: View): Boolean {
+        val title = view.findViewById<View>(R.id.card_title) ?: return false
+        return title.parent?.parent == view
+    }
+
+    private fun resetCard(row: ItemCardBinding) {
+        cancelScroll()
+        row.root.setOnClickListener(null)
+        row.root.setOnLongClickListener(null)
+        row.root.setOnKeyListener(null)
+        row.root.setOnFocusChangeListener(null)
+        row.root.tag = null
+        row.root.contentDescription = null
+        row.poster.setImageDrawable(null)
+        row.poster.tag = null
+        row.poster.scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+        row.sourceIcon.setImageDrawable(null)
+        row.sourceIcon.visibility = View.GONE
+        row.sourceName.visibility = View.GONE
+        row.markWatched.setOnClickListener(null)
+        row.markWatched.visibility = View.GONE
+        row.removeItem.setOnClickListener(null)
+        row.removeItem.visibility = View.GONE
+        row.watchProgress.visibility = View.GONE
+        row.watchProgress.progress = 0
+        row.posterFallback.text = ""
+        row.posterFallback.visibility = View.GONE
+        row.cardTitle.text = ""
+        row.cardSubtitle.text = ""
     }
 
     private fun clearImages(view: View) {
@@ -443,24 +814,69 @@ class ChatPanelController(
         }
     }
 
+    /**
+     * Posted on the main handler, not on the card. A pooled row's [View.post] stays
+     * queued after [harvest] detaches it, and [ViewGroup.offsetDescendantRectToMyCoords]
+     * then throws. Icon and poster callbacks capture a row too, but they return when the
+     * tag or the window attachment no longer matches. [scheduleFit] reads whatever child
+     * is in the container now, so it does not keep a recycled row.
+     */
     private fun scrollIntoView(child: View) {
-        val scroll = binding.messageScroll
-        child.post {
-            if (!attached) return@post
+        scrollTask?.let { main.removeCallbacks(it) }
+        val token = scrollGate.token()
+        val task = Runnable {
+            val container = binding.messageContainer
+            val alive = scrollGate.allow(
+                token,
+                attached && child.isAttachedToWindow,
+                descendsFrom(container, child),
+            )
+            if (!alive) return@Runnable
+            val scroll = binding.messageScroll
             val rect = Rect()
             child.getDrawingRect(rect)
-            binding.messageContainer.offsetDescendantRectToMyCoords(child, rect)
+            try {
+                container.offsetDescendantRectToMyCoords(child, rect)
+            } catch (_: IllegalArgumentException) {
+                return@Runnable
+            }
             val extra = dp(8)
             val top = rect.top - extra
             val bottom = rect.bottom + extra
             val viewport = scroll.height
-            if (viewport <= 0) return@post
+            if (viewport <= 0) return@Runnable
             val target = when {
                 top < scroll.scrollY -> top
                 bottom > scroll.scrollY + viewport -> bottom - viewport
-                else -> return@post
+                else -> return@Runnable
             }
             scroll.scrollTo(0, target.coerceAtLeast(0))
+        }
+        scrollTask = task
+        main.post(task)
+    }
+
+    private fun cancelScroll() {
+        scrollGate.cancel()
+        scrollTask?.let { main.removeCallbacks(it) }
+        scrollTask = null
+    }
+
+    private fun descendsFrom(ancestor: View, child: View): Boolean {
+        var current: View? = child
+        while (current != null) {
+            if (current == ancestor) return true
+            current = current.parent as? View
+        }
+        return false
+    }
+
+    private fun focusShown(view: View?) {
+        if (view == null || !attached || !view.isAttachedToWindow) return
+        if (!descendsFrom(binding.messageContainer, view)) return
+        try {
+            view.requestFocus()
+        } catch (_: IllegalArgumentException) {
         }
     }
 
@@ -581,7 +997,7 @@ class ChatPanelController(
             hideCardActions()
             host.onSaveCard(card)
         }
-        row.markWatched.requestFocus()
+        focusShown(row.markWatched)
     }
 
     private fun showCardActions(row: ItemCardBinding, card: ResultCard) {
@@ -596,7 +1012,7 @@ class ChatPanelController(
         row.markWatched.nextFocusLeftId = row.root.id
         actionViews += row.markWatched
         actionViews += row.removeItem
-        row.markWatched.requestFocus()
+        focusShown(row.markWatched)
         row.markWatched.contentDescription = binding.root.context.getString(R.string.mark_watched) + " " + card.title
     }
 
@@ -646,17 +1062,14 @@ class ChatPanelController(
     }
 
     /**
-     * A short transcript stays at scroll 0, so the first line is not pushed
-     * under the header. A longer one opens on the start of the latest message.
+     * Opening and prepending are pinned in [TranscriptList.onLayout], before the frame draws.
+     * This follow is only the small growth of a reply that is already on screen.
      */
     private fun scheduleFit() {
-        binding.root.post {
+        val scroll = binding.messageScroll
+        scroll.post {
             if (!attached) return@post
-            val scroll = binding.messageScroll
-            val container = binding.messageContainer
-            if (scroll.height <= 0 || container.childCount == 0) return@post
-            val child = container.getChildAt(container.childCount - 1)
-            scroll.scrollTo(0, TranscriptScroll.offset(scroll.height, container.height, child.top))
+            scroll.followGrowth()
         }
     }
 
@@ -677,6 +1090,26 @@ class ChatPanelController(
         params.width = width
         params.height = height
         view.layoutParams = params
+    }
+
+    private class Fill(
+        val token: Int,
+        val messages: List<TranscriptMessage>,
+        var interim: InterimReply?,
+        val jobs: List<PanelBind.Slice>,
+        val mode: PanelBind.Mode,
+        val focus: Boolean,
+        var index: Int = 0,
+        var didFocus: Boolean = false,
+        var focusTarget: View? = null,
+        val botRows: MutableMap<Int, ItemMessageBotBinding> = HashMap(),
+        val placed: MutableSet<Int> = HashSet(),
+        var actionLine: LinearLayout? = null,
+        var actionMessage: Int = -1,
+    )
+
+    private companion object {
+        const val INTERIM = "interim"
     }
 
     private fun dp(value: Int): Int {

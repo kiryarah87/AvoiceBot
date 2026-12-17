@@ -16,9 +16,10 @@ internal object LibrarySave {
     fun from(card: ResultCard, fallback: String = ""): WatchItem {
         val url = card.openUrl?.takeIf { it.isNotBlank() && !it.startsWith("library://") }
         val pkg = AppSources.packageName(card)
+        val type = card.type.lowercase()
         val kind = when {
             card.type.equals(KIND_YOUTUBE, true) || !card.videoId.isNullOrBlank() -> KIND_YOUTUBE
-            card.type.equals(KIND_SERIES, true) -> KIND_SERIES
+            type == KIND_SERIES || type == "tv" || type == "show" -> KIND_SERIES
             LibraryRules.isYoutube(null, pkg) -> KIND_YOUTUBE
             else -> KIND_FILM
         }
