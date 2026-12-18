@@ -40,8 +40,14 @@ internal object AliasTable {
             if (eq <= 0) continue
             val names = trimmed.substring(0, eq).split(',').map { TextFold.fold(it) }.filter { it.isNotEmpty() }
             val right = trimmed.substring(eq + 1).split(',').map { it.trim() }.filter { it.isNotEmpty() }
-            val video = right.any { it.equals("video", ignoreCase = true) }
-            val packages = right.filterNot { it.equals("video", ignoreCase = true) }
+            val packages = mutableListOf<String>()
+            var video = false
+            for (piece in right) {
+                val parts = piece.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                val kept = parts.filterNot { it.equals("video", ignoreCase = true) }
+                if (kept.size != parts.size) video = true
+                if (kept.isNotEmpty()) packages += kept.joinToString(" ")
+            }
             if (names.isEmpty() || packages.isEmpty()) continue
             rules += AliasRule(names, packages, video)
         }

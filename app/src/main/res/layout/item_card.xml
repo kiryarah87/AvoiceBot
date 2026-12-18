@@ -84,6 +84,18 @@
         android:scaleType="fitCenter"
         android:visibility="gone" />
 
+    <TextView
+        android:id="@+id/source_name"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:ellipsize="end"
+        android:gravity="end"
+        android:maxWidth="72dp"
+        android:maxLines="2"
+        android:textColor="@color/section"
+        android:textSize="11sp"
+        android:visibility="gone" />
+
     <ImageView
         android:id="@+id/mark_watched"
         android:layout_width="32dp"
@@ -112,19 +124,7 @@
         android:focusableInTouchMode="true"
         android:padding="7dp"
         android:scaleType="fitCenter"
-        android:src="@drawable/ic_close"
+        android:src="@drawable/ic_trash"
         android:tint="@color/icon_on_focus"
-        android:visibility="gone" />
-
-    <TextView
-        android:id="@+id/source_name"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:ellipsize="end"
-        android:gravity="end"
-        android:maxWidth="72dp"
-        android:maxLines="2"
-        android:textColor="@color/section"
-        android:textSize="11sp"
         android:visibility="gone" />
 </LinearLayout>

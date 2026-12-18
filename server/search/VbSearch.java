@@ -285,6 +285,7 @@ public class VbSearch {
   static volatile boolean ctxTried;
   static volatile String ctxError;
   static volatile long lastSeekStepMs = 10000;
+  static volatile boolean p_stepOverride;
 
   static String err(String reason) { return "{\"ok\":false,\"reason\":" + js(reason) + "}"; }
 
@@ -467,10 +468,85 @@ public class VbSearch {
     return !r.timeout && r.code == 0 && !r.out.toLowerCase(Locale.ROOT).contains("error");
   }
 
+  /** True if dumpsys media_session says no app currently owns the media buttons. */
+  static boolean mediaButtonSessionNull() {
+    Sh r = sh(SH_TIMEOUT_MS, "dumpsys", "media_session");
+    for (String raw : r.out.split("\n")) {
+      String line = raw.trim();
+      if (line.startsWith("Media button session is ")) {
+        String b = line.substring("Media button session is ".length()).trim();
+        return b.isEmpty() || b.equals("null") || isSystemSession(b.split("/")[0].trim());
+      }
+    }
+    return false;
+  }
+
   static boolean dispatch(String cmd) {
+    // v1.2.5: "cmd media_session dispatch" exits 0 and prints nothing even when no session receives the
+    // key ("Media button session is null"), so check that first and report the failure honestly.
+    if (mediaButtonSessionNull()) { System.out.println("control: dispatch " + cmd + " skipped: Media button session is null"); return false; }
     Sh r = sh(SH_TIMEOUT_MS, "cmd", "media_session", "dispatch", cmd);
     String o = r.out.toLowerCase(Locale.ROOT);
-    return !r.timeout && r.code == 0 && !o.contains("error") && !o.contains("unknown") && !o.contains("usage");
+    return !r.timeout && r.code == 0 && !o.contains("error") && !o.contains("unknown") && !o.contains("usage")
+        && !o.contains("media button session is null");
+  }
+
+  static Integer uidOfPackage(String pkg) {
+    if (pkg == null) return null;
+    Sh r = sh(SH_TIMEOUT_MS, "cmd", "package", "list", "packages", "-U", pkg);
+    java.util.regex.Matcher m = java.util.regex.Pattern.compile("package:" + java.util.regex.Pattern.quote(pkg) + "\\s+uid:(\\d+)").matcher(r.out);
+    if (m.find()) return Integer.parseInt(m.group(1));
+    for (String line : r.out.split("\n")) {
+      line = line.trim();
+      if (line.startsWith("package:" + pkg + " ")) {
+        int i = line.indexOf("uid:");
+        if (i >= 0) try { return Integer.parseInt(line.substring(i + 4).trim()); } catch (Exception ignore) {}
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Playback state of a package from dumpsys audio: "started" if any of its players is started,
+   * "paused" if one is paused/stopped and none started, null if it has no player.
+   */
+  static String audioState(String pkg) {
+    Integer uid = uidOfPackage(pkg);
+    if (uid == null) return null;
+    Sh r = sh(SH_TIMEOUT_MS, "dumpsys", "audio");
+    boolean paused = false;
+    java.util.regex.Pattern pu = java.util.regex.Pattern.compile("u/pid:" + uid + "/\\d+\\s+state:(\\w+)");
+    for (String raw : r.out.split("\n")) {
+      if (!raw.contains("AudioPlaybackConfiguration") || raw.contains("(not logged)")) continue;
+      java.util.regex.Matcher m = pu.matcher(raw);
+      if (!m.find()) continue;
+      String st = m.group(1);
+      if (st.equals("started")) return "started";
+      if (st.equals("paused") || st.equals("stopped")) paused = true;
+    }
+    return paused ? "paused" : null;
+  }
+
+  /** play/pause/stop for a player without a media session: key 85, direction chosen from dumpsys audio. */
+  static String sessionlessToggle(String cmd, String pkg) {
+    String st = audioState(pkg);
+    boolean send;
+    if (cmd.equals("play-pause")) send = true;
+    else if (cmd.equals("play")) send = !"started".equals(st);
+    else send = !"paused".equals(st); // pause, stop
+    if (st == null && !cmd.equals("play-pause")) {
+      // unknown state: PLAY_PAUSE would be a blind toggle; still send it but say the result is unverified
+      send = true;
+    }
+    if (!send) return "{\"ok\":true,\"method\":\"noop\",\"state\":" + js(st) + ",\"package\":" + js(pkg) + "}";
+    sleepMs(60);
+    boolean ok = injectKey(85);
+    sleepMs(700);
+    String after = audioState(pkg);
+    if (!ok) return err("play/pause key injection failed");
+    if (st != null && after != null && after.equals(st))
+      return "{\"ok\":false,\"reason\":\"player did not change state\",\"state\":" + js(after) + ",\"package\":" + js(pkg) + "}";
+    return "{\"ok\":true,\"method\":\"key85\",\"state\":" + js(after) + (st == null ? ",\"approx\":true" : "") + ",\"package\":" + js(pkg) + "}";
   }
 
   // ---- dumpsys fallback ------------------------------------------------------------------------
@@ -479,6 +555,7 @@ public class VbSearch {
   static Dump dumpSessions() {
     Dump best = null, first = null, btn = null;
     String btnPkg = null;
+    List<Dump> all = new ArrayList<>();
     Sh r = sh(SH_TIMEOUT_MS, "dumpsys", "media_session");
     Dump cur = null;
     for (String raw : r.out.split("\n")) {
@@ -490,6 +567,7 @@ public class VbSearch {
       }
       if (line.startsWith("package=")) {
         cur = new Dump(); cur.any = true; cur.pkg = line.substring(8).trim();
+        all.add(cur);
         if (first == null) first = cur;
         if (btn == null && btnPkg != null && btnPkg.equals(cur.pkg)) btn = cur;
         continue;
@@ -508,9 +586,106 @@ public class VbSearch {
         if (m.find()) { String d = m.group(1).trim(); if (!d.equals("null")) { int c = d.indexOf(", "); cur.title = c > 0 ? d.substring(0, c) : d; } }
       }
     }
+    lastDump = all;
+    lastBtnPkg = btnPkg;
     if (best != null) return best;
+    if (btn != null && !isSystemSession(btn.pkg)) return btn;
+    // v1.2.5: nothing is PLAYING and there is no app media-button session (sessionless players such as
+    // UPlayer). The first inactive session is a system one (com.android.server.telecom), so take the
+    // package of the top resumed activity instead.
+    String top = topResumedPackage();
+    if (top != null && !isSystemSession(top)) {
+      for (Dump d : all) if (top.equals(d.pkg)) return d;
+      Dump d = new Dump(); d.any = true; d.pkg = top; d.state = -1;
+      return d;
+    }
     if (btn != null) return btn;
     return first;
+  }
+
+  static volatile List<Dump> lastDump = new ArrayList<>();
+  static volatile String lastBtnPkg;
+
+  static boolean isSystemSession(String pkg) {
+    return pkg == null || pkg.startsWith("com.android.") || pkg.equals("android");
+  }
+
+  /** Package of the top resumed activity, from dumpsys activity activities; null if unknown. */
+  static String topResumedPackage() {
+    Sh r = sh(SH_TIMEOUT_MS, "dumpsys", "activity", "activities");
+    String fallback = null;
+    for (String raw : r.out.split("\n")) {
+      String line = raw.trim();
+      boolean top = line.startsWith("topResumedActivity=");
+      if (!top && !line.startsWith("mResumedActivity")) continue;
+      java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\su(\\d+)\\s+([A-Za-z0-9_.]+)/").matcher(line);
+      if (m.find()) { if (top) return m.group(2); if (fallback == null) fallback = m.group(2); }
+    }
+    return fallback;
+  }
+
+  // ---- paced key injection (v1.2.5) ------------------------------------------------------------
+  static volatile Object imGlobal; static volatile Method imInject; static volatile boolean imFailed;
+
+  static boolean injectKey(int code) {
+    try {
+      if (imGlobal == null && !imFailed) {
+        synchronized (CTRL_LOCK) {
+          if (imGlobal == null) {
+            try {
+              Class<?> g = Class.forName("android.hardware.input.InputManagerGlobal");
+              Object o = g.getMethod("getInstance").invoke(null);
+              imInject = g.getMethod("injectInputEvent", android.view.InputEvent.class, int.class);
+              imGlobal = o;
+            } catch (Throwable t) {
+              Class<?> c = Class.forName("android.hardware.input.InputManager");
+              imGlobal = c.getMethod("getInstance").invoke(null);
+              imInject = c.getMethod("injectInputEvent", android.view.InputEvent.class, int.class);
+            }
+          }
+        }
+      }
+      if (imGlobal == null) return keyevents(code, 1);
+      long t = android.os.SystemClock.uptimeMillis();
+      android.view.KeyEvent d = new android.view.KeyEvent(t, t, 0, code, 0);
+      android.view.KeyEvent u = new android.view.KeyEvent(android.os.SystemClock.uptimeMillis(), android.os.SystemClock.uptimeMillis(), 1, code, 0);
+      int src = (code == 21 || code == 22 || code == 23) ? android.view.InputDevice.SOURCE_DPAD : android.view.InputDevice.SOURCE_KEYBOARD;
+      d.setSource(src); u.setSource(src);
+      boolean a = (Boolean) imInject.invoke(imGlobal, d, 2); // WAIT_FOR_FINISH
+      boolean b = (Boolean) imInject.invoke(imGlobal, u, 2);
+      return a && b;
+    } catch (Throwable e) {
+      System.out.println("control: inject " + code + " failed: " + e);
+      imFailed = imGlobal == null;
+      return keyevents(code, 1);
+    }
+  }
+
+  static void sleepMs(long ms) { try { Thread.sleep(ms); } catch (InterruptedException ignore) {} }
+
+  /** Per-package seek behaviour for players without a media session. */
+  static class SeekProfile {
+    final boolean showFirst;   // first DPAD press only reveals the controls / seek bar
+    final long gapMs;          // pause between presses
+    final boolean commitCenter;// DPAD_CENTER applies the scrub preview
+    final long commitDelayMs;
+    final long stepMs;         // ms per press
+    SeekProfile(boolean showFirst, long gapMs, boolean commitCenter, long commitDelayMs, long stepMs) {
+      this.showFirst = showFirst; this.gapMs = gapMs; this.commitCenter = commitCenter;
+      this.commitDelayMs = commitDelayMs; this.stepMs = stepMs;
+    }
+  }
+  static final SeekProfile SEEK_DEFAULT = new SeekProfile(false, 120, false, 0, 10000);
+  static final Map<String, SeekProfile> SEEK_PROFILES = new HashMap<>();
+  static {
+    // UPlayer: a DPAD_RIGHT/LEFT burst only moves a preview and is never applied; presses must be paced,
+    // the first press just shows the controls, and DPAD_CENTER commits (tested 2026-12-18: 13 presses
+    // = +119 s, then CENTER jumped 2:50 -> 4:51).
+    SEEK_PROFILES.put("com.uapplication.uplayer", new SeekProfile(true, 120, true, 300, 10000));
+  }
+  static SeekProfile profileFor(String pkg) {
+    SeekProfile p = pkg == null ? null : SEEK_PROFILES.get(pkg);
+    return p != null ? p : SEEK_DEFAULT;
   }
 
   static long dumpPosition(Dump d) {
@@ -549,8 +724,15 @@ public class VbSearch {
       } catch (Throwable ignore) {}
     }
     if (pkg == null) { Dump d = dumpSessions(); if (d != null) pkg = d.pkg; }
-    if (dispatch(cmd)) return "{\"ok\":true,\"method\":\"dispatch\",\"package\":" + js(pkg) + "}";
-    if (keyevents(key, 1)) return "{\"ok\":true,\"method\":\"keys\",\"package\":" + js(pkg) + "}";
+    boolean noButtons = mediaButtonSessionNull();
+    if (!noButtons && dispatch(cmd)) return "{\"ok\":true,\"method\":\"dispatch\",\"package\":" + js(pkg) + "}";
+    if (noButtons && (cmd.equals("play") || cmd.equals("pause") || cmd.equals("stop") || cmd.equals("play-pause")))
+      return sessionlessToggle(cmd, pkg);
+    if (noButtons) {
+      if (!injectKey(key)) return err("media " + cmd + " failed");
+      return "{\"ok\":true,\"method\":\"inject\",\"approx\":true,\"package\":" + js(pkg) + "}";
+    }
+    if (keyevents(key, 1)) return "{\"ok\":true,\"method\":\"keys\",\"approx\":true,\"package\":" + js(pkg) + "}";
     return err("media " + cmd + " failed");
   }
 
@@ -578,6 +760,7 @@ public class VbSearch {
     if (!hasDelta && !hasTo) return err("seek needs delta_ms or to_ms");
     long delta = hasDelta ? lng(p, "delta_ms", 0) : 0;
     long to = hasTo ? lng(p, "to_ms", 0) : -1;
+    p_stepOverride = p.containsKey("step_ms") && !p.get("step_ms").trim().isEmpty();
     long step = seekStep(p);
 
     Sess s = best();
@@ -606,16 +789,33 @@ public class VbSearch {
   }
 
   static String seekByKeys(long delta, long step, long cur, long dur, String pkg) {
+    SeekProfile prof = profileFor(pkg);
+    if (prof != SEEK_DEFAULT && !p_stepOverride) step = prof.stepMs;
     int n = (int) Math.round(Math.abs(delta) / (double) step);
     if (n == 0 && delta != 0) n = 1;
     if (n > 60) n = 60;
+    int presses = 0;
     if (n > 0) {
       int code = delta > 0 ? 22 : 21; // DPAD_RIGHT / DPAD_LEFT
-      if (!keyevents(code, n)) return err("seek keyevents failed");
+      int total = n + (prof.showFirst ? 1 : 0);
+      for (int i = 0; i < total; i++) {
+        if (i > 0) sleepMs(prof.gapMs);
+        if (!injectKey(code)) return err("seek key injection failed");
+        presses++;
+      }
+      if (prof.commitCenter) {
+        sleepMs(prof.commitDelayMs);
+        if (!injectKey(23)) return err("seek commit (DPAD_CENTER) failed");
+      }
     }
-    long pos = cur >= 0 ? Math.max(0, cur + (long) n * step * (delta > 0 ? 1 : -1)) : -1;
+    boolean known = cur >= 0;
+    long pos = known ? Math.max(0, cur + (long) n * step * (delta > 0 ? 1 : -1)) : -1;
     if (dur > 0 && pos > dur) pos = dur;
-    return "{\"ok\":true,\"position_ms\":" + pos + ",\"duration_ms\":" + dur + ",\"method\":\"keys\",\"presses\":" + n + ",\"step_ms\":" + step + ",\"package\":" + js(pkg) + "}";
+    // position unknown (sessionless player): the keys were sent, but the resulting position is only
+    // estimated, so say so instead of pretending
+    return "{\"ok\":true" + (known ? "" : ",\"approx\":true") + ",\"position_ms\":" + pos + ",\"duration_ms\":" + dur
+        + ",\"method\":\"keys\",\"presses\":" + presses + ",\"step_ms\":" + step + ",\"commit\":" + prof.commitCenter
+        + ",\"package\":" + js(pkg) + "}";
   }
 
   static String statusResp(String pkg, String state, long pos, long dur, String title, String src) {
@@ -639,6 +839,14 @@ public class VbSearch {
     if (d == null) return statusResp(null, "none", -1, -1, null, "none");
     String st = d.state == 3 ? "playing" : (d.state == 2 ? "paused" : (d.state < 0 ? "none" : "paused"));
     if (d.state == 0 || d.state == 1 || d.state == 7) st = "none";
+    // 1.2.5: players without a media session (UPlayer) are invisible to media_session, so status said
+    // "none" while they were paused and the app treated "продолжи" as "open history". Fall back to the
+    // audio playback state of the package (same check ctlMedia uses for sessionless players).
+    if (st.equals("none") && d.pkg != null && !isSystemSession(d.pkg)) {
+      String au = audioState(d.pkg);
+      if ("started".equals(au)) return statusResp(d.pkg, "playing", dumpPosition(d), d.duration, d.title, "audio");
+      if ("paused".equals(au)) return statusResp(d.pkg, "paused", dumpPosition(d), d.duration, d.title, "audio");
+    }
     return statusResp(d.pkg, st, dumpPosition(d), d.duration, d.title, "dumpsys");
   }
 

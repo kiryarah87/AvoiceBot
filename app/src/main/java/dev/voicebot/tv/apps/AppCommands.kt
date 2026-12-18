@@ -53,6 +53,8 @@ internal object AppCommands {
     const val LAUNCH = 0.86
     const val SUGGEST = 0.72
     const val GAP = 0.06
+    private const val PREFIX_LIMIT = 3
+    private const val FORM_CAP = 12
 
     private val verbs = listOf(
         listOf("перейди", "в"),
@@ -66,6 +68,7 @@ internal object AppCommands {
         listOf("найти"),
         listOf("найди"),
     )
+    private val searchVerbs = setOf("найди", "найти")
     private val prepositions = setOf("в", "во", "на")
     private val types = setOf("фильм", "сериал", "мультфильм", "ролик", "кино", "видео")
     private val year = Regex("""(?:19|20)\d{2}""")
@@ -132,9 +135,11 @@ internal object AppCommands {
         var body = stripped.second
         if (body.firstOrNull()?.fold == "приложение") body = body.drop(1)
         if (body.isEmpty()) return null
+        forwardSearch(original, stripped.first, body, apps, rules)?.let { return it }
         var bestCount = 0
         var bestRanked: List<ScoredApp> = emptyList()
-        for (count in body.size downTo 1) {
+        val limit = minOf(PREFIX_LIMIT, body.size)
+        for (count in limit downTo 1) {
             val head = body.take(count).joinToString(" ") { it.fold }
             val ranked = rank(head, apps, rules)
             val top = ranked.firstOrNull()?.score ?: 0.0
@@ -143,6 +148,7 @@ internal object AppCommands {
                 bestCount = count
                 bestRanked = ranked
             }
+            if (top == 1.0) break
         }
         val top = bestRanked.firstOrNull() ?: return CommandDecision.Forward(original, "no-apps")
         val tail = body.drop(bestCount)
@@ -187,8 +193,11 @@ internal object AppCommands {
 
     fun rank(query: String, apps: List<KnownApp>, rules: List<AliasRule>): List<ScoredApp> {
         val alias = aliasHit(query, apps, rules)
+        val queryForms = cap(TextFold.forms(query))
+        val known = shapes(apps)
         return apps.map { app ->
-            val fuzzy = fuzzyScore(query, app)
+            val shape = known[app.packageName]
+            val fuzzy = if (shape == null) 0.0 else fuzzyScore(queryForms, shape)
             val aliased = alias?.app?.packageName == app.packageName
             val video = isVideoPackage(app) || (aliased && alias?.video == true)
             ScoredApp(
@@ -238,20 +247,69 @@ internal object AppCommands {
         return label == folded || (folded.length >= 4 && label.contains(folded))
     }
 
-    private fun fuzzyScore(query: String, app: KnownApp): Double {
-        val left = TextFold.forms(query)
+    /**
+     * A YouTube phrase such as «найди на ютубе …» is a bridge search.
+     * Resolving it from the alias word avoids scoring every installed app.
+     */
+    private fun forwardSearch(
+        original: String,
+        verb: String,
+        body: List<Tok>,
+        apps: List<KnownApp>,
+        rules: List<AliasRule>,
+    ): CommandDecision.Forward? {
+        val window = body.take(PREFIX_LIMIT)
+        for (tok in window) {
+            val rule = ruleFor(tok.fold, rules) ?: continue
+            if (!marksVideo(rule) || body.size == 1) continue
+            val app = firstInstalled(rule, apps)
+            val scored = if (app == null) emptyList() else listOf(ScoredApp(app, 1.0, true))
+            return CommandDecision.Forward(original, "video-search", scored)
+        }
+        if (verb in searchVerbs && window.none { ruleFor(it.fold, rules) != null }) {
+            return CommandDecision.Forward(original, "search")
+        }
+        return null
+    }
+
+    private fun marksVideo(rule: AliasRule): Boolean {
+        if (rule.video) return true
+        if (rule.names.any { "ютуб" in it || "youtube" in it }) return true
+        return rule.packages.any { hint ->
+            val text = hint.lowercase()
+            "youtube" in text || "smarttube" in text
+        }
+    }
+
+    private fun ruleFor(word: String, rules: List<AliasRule>): AliasRule? {
+        return rules.firstOrNull { rule -> rule.names.any { nameHit(word, it) } }
+    }
+
+    private fun firstInstalled(rule: AliasRule, apps: List<KnownApp>): KnownApp? {
+        for (hint in rule.packages) {
+            val matches = apps.filter { hintMatches(it, hint) }
+            if (matches.isEmpty()) continue
+            return matches.sortedWith(
+                compareByDescending<KnownApp> { it.leanback }.thenBy { it.label.length },
+            ).first()
+        }
+        return null
+    }
+
+    private fun fuzzyScore(left: Set<String>, shape: AppShape): Double {
         var best = 0.0
         for (a in left) {
-            for (b in TextFold.forms(app.label)) {
+            for (b in shape.label) {
+                if (!worthScoring(a, b, best)) continue
                 val score = Fuzzy.score(a, b)
                 if (score > best) best = score
+                if (best == 1.0) return 1.0
             }
         }
-        if (best == 1.0) return 1.0
-        for (token in app.packageName.split('.', '_', '-')) {
-            if (token.length < 2 || token.lowercase() in genericTokens) continue
+        for (forms in shape.tokens) {
             for (a in left) {
-                for (b in TextFold.forms(token)) {
+                for (b in forms) {
+                    if (!worthScoring(a, b, best)) continue
                     val score = Fuzzy.score(a, b)
                     val capped = if (score == 1.0) 0.90 else score * 0.85
                     if (capped > best) best = capped
@@ -259,6 +317,43 @@ internal object AppCommands {
             }
         }
         return best
+    }
+
+    /** Levenshtein cannot beat a length gap, so a long search prefix skips short app labels. */
+    private fun worthScoring(left: String, right: String, best: Double): Boolean {
+        if (left == right) return true
+        val max = maxOf(left.length, right.length)
+        if (max == 0) return false
+        val upper = 1.0 - kotlin.math.abs(left.length - right.length).toDouble() / max
+        return upper >= SUGGEST && upper > best
+    }
+
+    private fun shapes(apps: List<KnownApp>): Map<String, AppShape> {
+        val stamp = buildString {
+            for (app in apps) {
+                append(app.packageName)
+                append('\t')
+                append(app.label)
+                append('\n')
+            }
+        }
+        if (stamp == formStamp) return formCache
+        val built = HashMap<String, AppShape>(apps.size)
+        for (app in apps) {
+            val tokens = app.packageName.split('.', '_', '-').mapNotNull { token ->
+                if (token.length < 2 || token.lowercase() in genericTokens) null
+                else cap(TextFold.forms(token))
+            }
+            built[app.packageName] = AppShape(cap(TextFold.forms(app.label)), tokens)
+        }
+        formStamp = stamp
+        formCache = built
+        return built
+    }
+
+    private fun cap(forms: Set<String>): Set<String> {
+        if (forms.size <= FORM_CAP) return forms
+        return forms.take(FORM_CAP).toCollection(linkedSetOf())
     }
 
     private fun isVideoPackage(app: KnownApp): Boolean {
@@ -291,4 +386,8 @@ internal object AppCommands {
 
     private data class Tok(val raw: String, val fold: String)
     private data class AliasHit(val app: KnownApp, val video: Boolean)
+    private data class AppShape(val label: Set<String>, val tokens: List<Set<String>>)
+
+    private var formStamp: String = ""
+    private var formCache: Map<String, AppShape> = emptyMap()
 }

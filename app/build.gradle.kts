@@ -36,8 +36,8 @@ android {
         applicationId = "dev.voicebot.tv"
         minSdk = 26
         targetSdk = 34
-        versionCode = 16
-        versionName = "1.2.4"
+        versionCode = 18
+        versionName = "1.2.6"
         ndk {
             // The set-top box userspace is 32-bit (armeabi-v7a). The app is Kotlin
             // only; this filter keeps any future native library from shipping arm64.

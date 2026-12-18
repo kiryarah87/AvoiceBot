@@ -46,10 +46,18 @@ internal object LibraryRules {
     fun normalizeTitle(raw: String): String {
         val folded = TextFold.fold(raw)
         if (folded.isEmpty()) return ""
-        val parts = folded.split(' ')
-        val last = TextFold.nominative(parts.last())
-        return (parts.dropLast(1) + last).joinToString(" ")
+        return folded.split(' ').joinToString(" ") { TextFold.nominative(it) }
     }
+
+    /** SmartTube reports a stale session title of "OK". A real opened title is longer. */
+    fun keepPlayTitle(title: String): Boolean {
+        val trimmed = title.trim()
+        if (trimmed.length < 3) return false
+        if (trimmed.equals("OK", ignoreCase = true) || trimmed.equals("ок", ignoreCase = true)) return false
+        return true
+    }
+
+    fun resumePaused(state: String?): Boolean = state == "paused"
 
     fun sameTitle(left: String, right: String): Boolean {
         val a = normalizeTitle(left)

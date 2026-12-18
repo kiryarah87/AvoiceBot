@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.2.6 (versionCode 18)
+
+- A paced seek is given 18 seconds to answer `GET /control?action=seek`. UPlayer and SmartTube take about 2 seconds for ±2 minutes and about 8 seconds for ±10 minutes, and the old 1.5 second read timeout reported «Не удалось управлять плеером» after the seek had already landed. Status, pause, and volume keep a 5 second read timeout. The connect timeout is 4 seconds.
+- `{"ok":true,"approx":true}` on a seek is success. Sessionless players do not report a position, so VbSearch marks a paced key sequence that actually ran. The pill shows «⏩ +2 мин» or «⏪ −2 мин». Only `ok: false` says «Не получилось перемотать».
+- «Найди на ютубе …» is recognized from the alias word and sent to the bridge without scoring every installed app, and without querying the package manager again. The installed-app list is scanned once in the background. A YouTube or other search phrase reaches the bridge in under 200 ms.
+- Debug signing certificate is unchanged (SHA-256 `634dbc2e8f8bc602c91d00a30da3052630665fd3ab4b7050c447bb047690fe8a`). Release signing certificate is unchanged (SHA-256 `8157b2925f18190d8cbcde80a239daa63d04020e19dfb5a8c71d1faf8bd2309c`). The release APK does not replace a debug install.
+
+## 1.2.5 (versionCode 17)
+
+- «Стоп», «останови», «остановись» and «остановить» pause. «Выключи видео», «закрой видео» and «закрой плеер» close the video (`cmd=stop`). «Сделай погромче», «сделать погромче», «прибавь громче» and «убавь тише» change the volume. While something is playing or paused, a player phrase stays on the device instead of opening app cards over the picture. A helper answer of `ok: false` or `approx` says what failed, for example «Не получилось перемотать», and does not show «+N мин».
+- Closing a video remembers the package, the history URL and the position. «Продолжи» within 30 minutes, when nothing is playing, opens that video again. SmartTube gets the watch URL with `&t=<seconds>`. Another app opens through the same path as a history row. A paused video is played instead of opening history.
+- «Продолжи», «продолжи просмотр», «продолжить просмотр», «продолжай смотреть», «играть дальше» and «resume» resume. «Просмотр» and «смотреть» are not used as a title. If the helper says the video is paused, the command is play. Otherwise the last history row opens.
+- «Убери Книгу Илая из списка» matches «Книга Илая»: every word of the title is folded to the nominative, not only the last one. «Убери из списка …» and «удали из вишлиста …» remove that title. «Удали фильм …» removes it when that title is on the list. The list panel says «Долгое ОК — действия». The remove button is a filled trash glyph and sits after the title, and the source name is hidden while the actions are shown.
+- «Добавь их в список», and the same with «его», «её», «это» or «эти», adds the previous results. It does not search for a title that starts with the pronoun. The same work in several apps, matched by TMDB id or by title and year, is one row. Different years, and «Дюна» against «Дюна: Часть вторая», stay separate.
+- A playback sample titled «OK», «ок», or anything shorter than 3 characters does not become a history row. The position is written onto the film already opened in that app. A short junk sample does not delete that film.
+- A YouTube search phrase no longer tries every word of the phrase against every app. Matching uses the first three words, and each app's folded names are cached until the app list changes. Dispatch of a long search phrase is under a tenth of a second.
+- Opening the panel without the microphone does not start a foreground service of type microphone. That type is requested only while listening, or in the moment before listening starts.
+- Debug signing certificate is unchanged (SHA-256 `634dbc2e8f8bc602c91d00a30da3052630665fd3ab4b7050c447bb047690fe8a`). Release signing certificate is unchanged (SHA-256 `8157b2925f18190d8cbcde80a239daa63d04020e19dfb5a8c71d1faf8bd2309c`). The release APK does not replace a debug install.
+
 ## 1.2.4 (versionCode 16)
 
 - The result panel opens on the latest request. The user line is laid out first and the scroll position is set in that same layout, before the frame is drawn. Older rows are inserted above it and the scroll moves with them, so the viewport does not travel back through history. A focus change jumps when the distance is more than one screen. Smooth scrolling is only for a short follow while the panel is already open and the view is already at the bottom, and it never moves more than one screen. Focus goes to the first card of the new answer. D-pad up still walks older requests. The first frame is still the shell.

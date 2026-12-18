@@ -9,9 +9,12 @@ internal object OverlayDuty {
         return panelVisible || pending || warm
     }
 
-    /** Microphone type while the panel is open, speech is active, or a show is about to attach. */
-    fun holdMicrophone(listening: Boolean, panelVisible: Boolean, armed: Boolean = false): Boolean {
-        return listening || panelVisible || armed
+    /**
+     * Microphone type only while speech is running or a listen is about to start.
+     * Opening the panel on its own must not ask for the microphone type.
+     */
+    fun holdMicrophone(listening: Boolean, armed: Boolean = false): Boolean {
+        return listening || armed
     }
 
     fun showResult(panelVisible: Boolean, mainResumed: Boolean): Boolean = !panelVisible && !mainResumed

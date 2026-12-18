@@ -68,8 +68,8 @@ import java.util.concurrent.Executors
  * Keeps the chat warm in the background and draws it on the right without a new activity.
  * A short mic press draws a non-focusable listening pill. The chat panel opens
  * for a long press, the launcher, or a reply that needs to be read.
- * The microphone foreground type is taken while the voice activity is resumed,
- * then held while the pill or the panel is visible.
+ * The microphone foreground type is taken only while listening, or in the moment
+ * before listening starts. An open panel does not ask for it.
  */
 class ChatOverlayService : Service() {
     private val main = Handler(Looper.getMainLooper())
@@ -308,6 +308,7 @@ class ChatOverlayService : Service() {
         speech?.warm()
         ensureController(view)
         controller?.prewarm()
+        (application as VoiceBotApp).appCatalog.warmInstalled()
         (application as VoiceBotApp).appCatalog.warmProviders()
         maybeHousekeep()
         pill.warm()
@@ -939,7 +940,8 @@ class ChatOverlayService : Service() {
             refreshDuty()
             return
         }
-        val libraryCmd = LibraryCommands.parse(spoken)
+        val listed = libraryTitles()
+        val libraryCmd = LibraryCommands.parse(spoken, listed)
         if (libraryCmd != null) {
             Log.i(Logx.TAG, "Library command ${libraryCmd.javaClass.simpleName}")
             library().handle(libraryCmd, fromPill, spoken)
@@ -955,6 +957,12 @@ class ChatOverlayService : Service() {
         val player = PlayerCommands.parse(spoken)
         if (player != null) {
             runPlayer(player, fromPill, spoken)
+            return
+        }
+        if (StorageTrim.playing(lastPlayState) && PlayerCommands.blocksBridge(spoken)) {
+            Log.i(Logx.TAG, "Player phrase stays off the bridge")
+            showConfirmation(PlayerMessages.UNPARSED, 2_000L)
+            refreshDuty()
             return
         }
         cancelHide()
@@ -1003,10 +1011,7 @@ class ChatOverlayService : Service() {
             }
             Log.i(Logx.TAG, "Player result $message")
             main.post {
-                val slow = message == PlayerMessages.FAILED ||
-                    message == PlayerMessages.SUBTITLES ||
-                    message == PlayerMessages.NO_PLAYER ||
-                    message == PlayerMessages.NO_TIME
+                val slow = PlayerMessages.slow(message)
                 if (fromPill) {
                     if (gen != pillGen || !pill.isShown) return@post
                     pill.message(message)
@@ -1115,9 +1120,14 @@ class ChatOverlayService : Service() {
     private fun microphoneArmed(): Boolean {
         return OverlayDuty.holdMicrophone(
             VoiceRuntime.listening,
-            panel != null || pill.isShown,
             pendingListen || pendingPill || waitingForTrigger,
         )
+    }
+
+    private fun libraryTitles(): List<String> {
+        val app = application as VoiceBotApp
+        if (!app.isLibraryReady()) return emptyList()
+        return app.library.items().map { it.title }
     }
 
     private fun refreshDuty() {

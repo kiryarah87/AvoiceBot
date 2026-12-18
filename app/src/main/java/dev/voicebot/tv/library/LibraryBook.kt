@@ -59,18 +59,24 @@ internal object LibraryBook {
         now: Long,
         id: () -> String,
     ): PlaybackUpdate {
-        val title = sample.title?.trim().orEmpty()
-        if (title.isEmpty() && sample.packageName.isNullOrBlank()) {
-            return PlaybackUpdate(history, items, false)
+        val raw = sample.title?.trim().orEmpty()
+        val usable = LibraryRules.keepPlayTitle(raw)
+        val named = if (usable) {
+            raw
+        } else {
+            history.filter { entry ->
+                !sample.packageName.isNullOrBlank() &&
+                    entry.packageName.equals(sample.packageName, true) &&
+                    LibraryRules.keepPlayTitle(entry.title)
+            }.maxByOrNull { it.lastSeen }?.title.orEmpty()
         }
+        if (named.isEmpty()) return PlaybackUpdate(history, items, false)
         val youtube = LibraryRules.isYoutube(null, sample.packageName)
         if (sample.durationMs > 0L && !LibraryRules.acceptDuration(sample.durationMs, youtube)) {
-            val kept = if (title.isEmpty()) history else history.filterNot {
-                LibraryRules.sameWork(it, sample.packageName, title)
-            }
+            if (!usable) return PlaybackUpdate(history, items, false)
+            val kept = history.filterNot { LibraryRules.sameWork(it, sample.packageName, named) }
             return PlaybackUpdate(cap(kept), items, false)
         }
-        val named = title.ifBlank { return PlaybackUpdate(history, items, false) }
         val finished = LibraryRules.isFinished(sample.positionMs, sample.durationMs)
         val index = history.indexOfFirst { LibraryRules.sameWork(it, sample.packageName, named) }
         val nextHistory = if (index < 0) {

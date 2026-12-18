@@ -7,6 +7,9 @@ internal sealed class PlayerCommand {
     data object Resume : PlayerCommand()
     data object PlayPause : PlayerCommand()
     data object Stop : PlayerCommand()
+
+    /** Close the playing video (`cmd=stop`). Spoken stop words are [Pause]. */
+    data object Close : PlayerCommand()
     data class SeekDelta(val deltaMs: Long) : PlayerCommand()
     data class SeekTo(val toMs: Long) : PlayerCommand()
     data object Next : PlayerCommand()
@@ -19,7 +22,10 @@ internal sealed class PlayerCommand {
 
 /** Local player phrases. A search or an app name returns null so the caller can keep going. */
 internal object PlayerCommands {
-    private val leading = setOf("пожалуйста", "можно", "давай", "а", "ну", "слушай")
+    private val leading = setOf(
+        "пожалуйста", "можно", "давай", "а", "ну", "слушай",
+        "сделай", "сделать", "прибавь", "убавь",
+    )
     private val trailing = setOf("пожалуйста", "плиз", "please", "фильм", "видео", "плеер", "ролик")
     private val searchLeads = setOf(
         "найди", "найти", "открой", "открыть", "запусти", "запустить", "покажи", "поищи", "поиск", "ищи",
@@ -32,6 +38,11 @@ internal object PlayerCommands {
     private val units = minuteUnits + setOf("сек", "секунду", "секунда", "секунды", "секунд", "час", "часа", "часов")
     private val ordinalSuffix = setOf("ю", "й", "я", "го", "ую", "ой", "ая", "ый", "ое", "ью")
     private val stepWords = setOf("шаг", "шага", "шагов", "пункт", "пункта", "пунктов")
+    private val controlWords = setOf(
+        "пауза", "паузу", "стоп", "останови", "остановись", "остановить",
+        "громче", "погромче", "тише", "потише", "перемотай", "перемотать",
+        "промотай", "промотать", "мотай", "отмотай", "отмотать", "субтитры",
+    )
     private val time = Regex("""(\d{1,2}):(\d{2})(?::(\d{2}))?""")
     private val ones = mapOf(
         "ноль" to 0, "один" to 1, "одна" to 1, "одну" to 1, "одно" to 1,
@@ -57,10 +68,16 @@ internal object PlayerCommands {
         "на паузу" to PlayerCommand.Pause,
         "поставь на паузу" to PlayerCommand.Pause,
         "поставь паузу" to PlayerCommand.Pause,
-        "стоп" to PlayerCommand.Stop,
-        "останови" to PlayerCommand.Stop,
-        "остановись" to PlayerCommand.Stop,
-        "остановить" to PlayerCommand.Stop,
+        "стоп" to PlayerCommand.Pause,
+        "останови" to PlayerCommand.Pause,
+        "остановись" to PlayerCommand.Pause,
+        "остановить" to PlayerCommand.Pause,
+        "выключи видео" to PlayerCommand.Close,
+        "выключить видео" to PlayerCommand.Close,
+        "закрой видео" to PlayerCommand.Close,
+        "закрыть видео" to PlayerCommand.Close,
+        "закрой плеер" to PlayerCommand.Close,
+        "закрыть плеер" to PlayerCommand.Close,
         "продолжи" to PlayerCommand.Resume,
         "продолжить" to PlayerCommand.Resume,
         "продолжай" to PlayerCommand.Resume,
@@ -137,10 +154,22 @@ internal object PlayerCommands {
         var tokens = tokenize(raw)
         if (tokens.isEmpty()) return null
         tokens = strip(tokens)
-        if (tokens.isEmpty() || isSearch(tokens)) return null
+        if (tokens.isEmpty()) return null
+        if (isSearch(tokens)) return null
         exact(tokens)?.let { return it }
         parseVolume(tokens)?.let { return it }
         return parseSeek(tokens)
+    }
+
+    /**
+     * A player phrase that must not be sent to the bridge while something is playing.
+     * Search and app names stay false.
+     */
+    fun blocksBridge(raw: String): Boolean {
+        if (parse(raw) != null) return true
+        val tokens = strip(tokenize(raw))
+        if (tokens.isEmpty() || isSearch(tokens)) return false
+        return tokens.first() in controlWords
     }
 
     fun label(command: PlayerCommand): String {
@@ -148,7 +177,8 @@ internal object PlayerCommands {
             PlayerCommand.Pause -> "⏸ Пауза"
             PlayerCommand.Resume -> "▶ Продолжаю"
             PlayerCommand.PlayPause -> "⏯ Пауза"
-            PlayerCommand.Stop -> "⏹ Стоп"
+            PlayerCommand.Stop -> "⏸ Пауза"
+            PlayerCommand.Close -> "⏹ Закрыл"
             is PlayerCommand.SeekDelta -> {
                 val text = PlayerClock.span(kotlin.math.abs(command.deltaMs))
                 if (command.deltaMs >= 0) "⏩ +$text" else "⏪ −$text"
@@ -194,6 +224,7 @@ internal object PlayerCommands {
         if (first in searchLeads) return true
         if (first == "включи" || first == "включить" || first == "выключи" || first == "выключить") {
             val second = tokens.getOrNull(1)
+            if ((first == "выключи" || first == "выключить") && second == "видео" && tokens.size == 2) return false
             return second != "звук" && second != "звука" && second != "субтитры"
         }
         return false
@@ -365,6 +396,7 @@ internal object PlayerQueries {
             PlayerCommand.Resume -> "action=media&cmd=play"
             PlayerCommand.PlayPause -> "action=media&cmd=play-pause"
             PlayerCommand.Stop -> "action=media&cmd=stop"
+            PlayerCommand.Close -> "action=media&cmd=stop"
             PlayerCommand.Next -> "action=media&cmd=next"
             PlayerCommand.Previous -> "action=media&cmd=previous"
             is PlayerCommand.SeekDelta -> "action=seek&delta_ms=${command.deltaMs}"
@@ -381,4 +413,47 @@ internal object PlayerMessages {
     const val SUBTITLES = "Этот плеер не даёт переключать субтитры голосом"
     const val NO_PLAYER = "Плеер не играет"
     const val NO_TIME = "Плеер не сообщил время"
+    const val UNPARSED = "Не понял команду плеера"
+
+    /**
+     * `ok: true` confirmed the command, including a paced seek that returns `approx: true`
+     * because the player has no playback position. Only `ok: false` is a failure.
+     */
+    fun accepted(body: ControlBody): Boolean = body.ok
+
+    /** What to say when the helper did not confirm the command. Never the success label. */
+    fun denied(command: PlayerCommand): String {
+        return when (command) {
+            is PlayerCommand.SeekDelta, is PlayerCommand.SeekTo -> "Не получилось перемотать"
+            is PlayerCommand.Volume -> "Не получилось изменить громкость"
+            PlayerCommand.Pause, PlayerCommand.Stop -> "Не получилось поставить на паузу"
+            PlayerCommand.Close -> "Не получилось закрыть"
+            PlayerCommand.Resume, PlayerCommand.PlayPause -> "Не получилось продолжить"
+            PlayerCommand.Next, PlayerCommand.Previous -> "Не получилось переключить серию"
+            PlayerCommand.Remaining, PlayerCommand.Elapsed -> NO_PLAYER
+            is PlayerCommand.Subtitles -> SUBTITLES
+        }
+    }
+
+    fun slow(message: String): Boolean {
+        return message == FAILED || message == SUBTITLES || message == NO_PLAYER ||
+            message == NO_TIME || message == UNPARSED || message.startsWith("Не получилось")
+    }
+}
+
+/** Whether a video closed a moment ago should be opened again, and how to attach its position. */
+internal object PlayerResume {
+    const val WINDOW_MS = 30L * 60L * 1000L
+
+    fun shouldReopen(state: String?, savedAt: Long, now: Long): Boolean {
+        if (savedAt <= 0L || now < savedAt || now - savedAt >= WINDOW_MS) return false
+        return state == "none" || state == "stopped"
+    }
+
+    fun withTime(url: String, positionMs: Long): String {
+        val seconds = (positionMs / 1000L).coerceAtLeast(0L)
+        val without = url.replace(Regex("([?&])t=\\d*"), "").trimEnd('?', '&')
+        val join = if ('?' in without) "&" else "?"
+        return "$without${join}t=$seconds"
+    }
 }

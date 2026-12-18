@@ -217,7 +217,7 @@ class HttpTransport(
     private data class HttpResult(val code: Int, val body: String)
 
     companion object {
-        const val USER_AGENT = "voiceBot-tv/1.2.4"
+        const val USER_AGENT = "voiceBot-tv/1.2.6"
         const val MISSING_URL = "Укажите адрес voiceBot в настройках"
         const val MISSING_TRANSPORT = "Транспорт не запущен"
         const val TIMEOUT = "voiceBot не ответил вовремя"

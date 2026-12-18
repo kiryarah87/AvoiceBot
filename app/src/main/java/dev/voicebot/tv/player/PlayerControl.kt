@@ -10,6 +10,11 @@ import android.media.session.PlaybackState
 import android.provider.Settings
 import android.util.Log
 import dev.voicebot.tv.Logx
+import dev.voicebot.tv.library.HistoryEntry
+import dev.voicebot.tv.library.KIND_FILM
+import dev.voicebot.tv.library.KIND_YOUTUBE
+import dev.voicebot.tv.library.LibraryLaunch
+import dev.voicebot.tv.library.LibraryRules
 import dev.voicebot.tv.transport.HttpTransport
 import java.net.HttpURLConnection
 import java.net.URL
@@ -23,20 +28,50 @@ internal class PlayerControl(
     private val context: Context,
     private val baseUrl: String = DEFAULT_BASE,
 ) {
+    private var closed: ClosedPlay? = null
     fun perform(command: PlayerCommand): String {
+        if (command is PlayerCommand.Close) captureClosed()
+        if (command is PlayerCommand.Resume) {
+            when (val hit = resumePausedOrReopen()) {
+                is ResumeHit.Handled -> return hit.message
+                ResumeHit.Miss -> Unit
+            }
+        }
         val remote = fetch(PlayerQueries.of(command))
         if (remote != null) {
-            Log.i(Logx.TAG, "Player helper ok=${remote.ok} method=${remote.method ?: "-"} state=${remote.state ?: "-"}")
-            if (remote.ok || command is PlayerCommand.Subtitles) return fromBody(command, remote)
-        } else {
-            Log.w(Logx.TAG, "Player helper unreachable for ${command.javaClass.simpleName}")
+            Log.i(Logx.TAG, "Player helper ok=${remote.ok} approx=${remote.approx} method=${remote.method ?: "-"} state=${remote.state ?: "-"}")
+            if (!PlayerMessages.accepted(remote)) return PlayerMessages.denied(command)
+            return fromBody(command, remote)
         }
+        Log.w(Logx.TAG, "Player helper unreachable for ${command.javaClass.simpleName}")
         fromSession(command)?.let { return it }
         if (command is PlayerCommand.Volume && adjustVolume(command)) {
             Log.i(Logx.TAG, "Player volume via AudioManager dir=${command.dir} steps=${command.steps}")
             return PlayerCommands.label(command)
         }
         return PlayerMessages.FAILED
+    }
+
+    /**
+     * Play if the helper says paused. If the video was closed less than 30 minutes ago
+     * and nothing is playing, open it again. [ResumeHit.Miss] means the caller should keep going.
+     */
+    fun resumePausedOrReopen(): ResumeHit {
+        val status = fetch("action=status")
+        val state = status?.state
+        if (LibraryRules.resumePaused(state)) {
+            val remote = fetch(PlayerQueries.of(PlayerCommand.Resume))
+            if (remote == null) return ResumeHit.Miss
+            if (!PlayerMessages.accepted(remote)) {
+                return ResumeHit.Handled(PlayerMessages.denied(PlayerCommand.Resume))
+            }
+            return ResumeHit.Handled(PlayerCommands.label(PlayerCommand.Resume))
+        }
+        val saved = closed
+        if (saved != null && PlayerResume.shouldReopen(state, saved.at, System.currentTimeMillis())) {
+            if (reopen(saved)) return ResumeHit.Handled(PlayerCommands.label(PlayerCommand.Resume))
+        }
+        return ResumeHit.Miss
     }
 
     fun readStatus(): ControlBody? = fetch("action=status")
@@ -68,8 +103,8 @@ internal class PlayerControl(
     private fun fetch(query: String): ControlBody? {
         val connection = (URL("$baseUrl/control?$query").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = TIMEOUT_MS
-            readTimeout = TIMEOUT_MS
+            connectTimeout = CONNECT_MS
+            readTimeout = readTimeoutMs(query)
             instanceFollowRedirects = false
             setRequestProperty("Accept", "application/json")
             setRequestProperty("User-Agent", HttpTransport.USER_AGENT)
@@ -105,7 +140,7 @@ internal class PlayerControl(
                     if (playing) controls.pause() else controls.play()
                     PlayerCommands.label(command)
                 }
-                PlayerCommand.Stop -> {
+                PlayerCommand.Stop, PlayerCommand.Close -> {
                     controls.stop()
                     PlayerCommands.label(command)
                 }
@@ -193,8 +228,60 @@ internal class PlayerControl(
         }
     }
 
+    private fun captureClosed() {
+        val status = fetch("action=status") ?: return
+        if (!status.ok) return
+        if (status.state != "playing" && status.state != "paused") return
+        closed = ClosedPlay(
+            packageName = status.packageName,
+            url = status.url,
+            positionMs = status.positionMs ?: 0L,
+            title = status.title,
+            at = System.currentTimeMillis(),
+        )
+    }
+
+    private fun reopen(saved: ClosedPlay): Boolean {
+        val pkg = saved.packageName
+        val smart = pkg?.contains("smarttube", ignoreCase = true) == true
+        val rawUrl = saved.url?.takeIf { it.isNotBlank() }
+        val url = if (smart && rawUrl != null) PlayerResume.withTime(rawUrl, saved.positionMs) else rawUrl
+        val title = saved.title?.takeIf { LibraryRules.keepPlayTitle(it) } ?: rawUrl?.let { "Видео" } ?: return false
+        return LibraryLaunch.open(
+            context,
+            HistoryEntry(
+                id = "resume-closed",
+                title = title,
+                packageName = pkg,
+                openUrl = url,
+                positionMs = saved.positionMs,
+                kind = if (smart) KIND_YOUTUBE else KIND_FILM,
+            ),
+        )
+    }
+
+    private data class ClosedPlay(
+        val packageName: String?,
+        val url: String?,
+        val positionMs: Long,
+        val title: String?,
+        val at: Long,
+    )
+
     companion object {
         const val DEFAULT_BASE = "http://127.0.0.1:8788"
-        const val TIMEOUT_MS = 1_500
+        const val CONNECT_MS = 4_000
+        const val READ_MS = 5_000
+        const val SEEK_READ_MS = 18_000
+
+        /** Paced seeks answer after the key sequence. Status, pause, and volume stay short. */
+        fun readTimeoutMs(query: String): Int {
+            return if (query.startsWith("action=seek")) SEEK_READ_MS else READ_MS
+        }
     }
+}
+
+internal sealed class ResumeHit {
+    data class Handled(val message: String) : ResumeHit()
+    data object Miss : ResumeHit()
 }

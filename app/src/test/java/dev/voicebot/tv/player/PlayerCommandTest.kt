@@ -9,8 +9,10 @@ class PlayerCommandTest {
     fun phrases() {
         val cases = listOf(
             "пауза" to PlayerCommand.Pause,
-            "стоп" to PlayerCommand.Stop,
-            "останови" to PlayerCommand.Stop,
+            "стоп" to PlayerCommand.Pause,
+            "останови" to PlayerCommand.Pause,
+            "остановись" to PlayerCommand.Pause,
+            "остановить" to PlayerCommand.Pause,
             "поставь на паузу" to PlayerCommand.Pause,
             "продолжи" to PlayerCommand.Resume,
             "играй" to PlayerCommand.Resume,
@@ -36,6 +38,10 @@ class PlayerCommandTest {
             "дальше серию" to PlayerCommand.Next,
             "предыдущая серия" to PlayerCommand.Previous,
             "громче" to PlayerCommand.Volume("up", 1),
+            "сделай погромче" to PlayerCommand.Volume("up", 1),
+            "сделать погромче" to PlayerCommand.Volume("up", 1),
+            "прибавь громче" to PlayerCommand.Volume("up", 1),
+            "убавь тише" to PlayerCommand.Volume("down", 1),
             "тише на три" to PlayerCommand.Volume("down", 3),
             "выключи звук" to PlayerCommand.Volume("mute", 1),
             "включи звук" to PlayerCommand.Volume("unmute", 1),
@@ -46,9 +52,15 @@ class PlayerCommandTest {
             "на пятьдесят пять секунд вперед" to PlayerCommand.SeekDelta(55_000L),
             "перемотай вперед на 2 часа" to PlayerCommand.SeekDelta(2 * 3_600_000L),
             "можно паузу" to PlayerCommand.Pause,
-            "останови фильм" to PlayerCommand.Stop,
+            "останови фильм" to PlayerCommand.Pause,
+            "выключи видео" to PlayerCommand.Close,
+            "выключить видео" to PlayerCommand.Close,
+            "закрой видео" to PlayerCommand.Close,
+            "закрыть видео" to PlayerCommand.Close,
+            "закрой плеер" to PlayerCommand.Close,
+            "закрыть плеер" to PlayerCommand.Close,
         )
-        assertEquals(39, cases.size)
+        assertEquals(51, cases.size)
         val missed = cases.mapNotNull { (phrase, expected) ->
             val got = PlayerCommands.parse(phrase)
             if (got == expected) null else "$phrase expected=$expected got=$got"
@@ -63,6 +75,57 @@ class PlayerCommandTest {
         assertNull(PlayerCommands.parse("включи ютуб"))
         assertNull(PlayerCommands.parse("найди Матрицу в нуме"))
         assertNull(PlayerCommands.parse("поставь чайник"))
+        assertNull(PlayerCommands.parse("выключи ютуб"))
+    }
+
+    @Test
+    fun aPlayerPhraseDoesNotLookLikeASearch() {
+        assertEquals(PlayerCommand.Close, PlayerCommands.parse("выключи видео"))
+        assertEquals(true, PlayerCommands.blocksBridge("сделай погромче"))
+        assertEquals(true, PlayerCommands.blocksBridge("стоп"))
+        assertEquals(true, PlayerCommands.blocksBridge("перемотай куда-нибудь"))
+        assertEquals(false, PlayerCommands.blocksBridge("включи ютуб"))
+        assertEquals(false, PlayerCommands.blocksBridge("открой лампу"))
+        assertEquals(false, PlayerCommands.blocksBridge("найди фильм"))
+        assertEquals(false, PlayerCommands.blocksBridge("поставь чайник"))
+    }
+
+    @Test
+    fun aFailedSeekIsNotAFakeJump() {
+        val seek = PlayerCommand.SeekDelta(5 * 60_000L)
+        assertEquals("⏩ +5 мин", PlayerCommands.label(seek))
+        assertEquals("Не получилось перемотать", PlayerMessages.denied(seek))
+        val failed = ControlBodies.parse("""{"ok":false,"approx":true,"reason":"approx"}""")
+        assertEquals(false, failed?.ok)
+        assertEquals(true, failed?.approx)
+        assertEquals(false, PlayerMessages.accepted(failed!!))
+        val approximate = ControlBody(ok = true, approx = true)
+        assertEquals(true, PlayerMessages.accepted(approximate))
+        assertEquals("⏩ +2 мин", PlayerCommands.label(PlayerCommand.SeekDelta(2 * 60_000L)))
+        assertEquals("⏪ −2 мин", PlayerCommands.label(PlayerCommand.SeekDelta(-2 * 60_000L)))
+        assertEquals(true, PlayerMessages.accepted(ControlBody(ok = true)))
+        assertEquals(false, PlayerMessages.denied(seek).contains("+"))
+        assertEquals(18_000, PlayerControl.readTimeoutMs("action=seek&delta_ms=120000"))
+        assertEquals(18_000, PlayerControl.readTimeoutMs("action=seek&to_ms=0"))
+        assertEquals(5_000, PlayerControl.readTimeoutMs("action=status"))
+        assertEquals(5_000, PlayerControl.readTimeoutMs("action=media&cmd=pause"))
+        assertEquals(5_000, PlayerControl.readTimeoutMs("action=volume&dir=up&steps=1"))
+        assertEquals(4_000, PlayerControl.CONNECT_MS)
+    }
+
+    @Test
+    fun aClosedVideoReopensOnlyWhileItIsRecent() {
+        val saved = 1_000L
+        assertEquals(true, PlayerResume.shouldReopen("none", saved, saved + 29 * 60_000L))
+        assertEquals(true, PlayerResume.shouldReopen("stopped", saved, saved + 1_000L))
+        assertEquals(false, PlayerResume.shouldReopen("paused", saved, saved + 1_000L))
+        assertEquals(false, PlayerResume.shouldReopen("playing", saved, saved + 1_000L))
+        assertEquals(false, PlayerResume.shouldReopen("none", saved, saved + PlayerResume.WINDOW_MS))
+        assertEquals("https://youtu.be/abc?t=90", PlayerResume.withTime("https://youtu.be/abc", 90_000L))
+        assertEquals("https://youtu.be/abc?v=1&t=90", PlayerResume.withTime("https://youtu.be/abc?v=1", 90_000L))
+        assertEquals("https://youtu.be/abc?v=1&t=12", PlayerResume.withTime("https://youtu.be/abc?v=1&t=3", 12_000L))
+        assertEquals("action=media&cmd=stop", PlayerQueries.of(PlayerCommand.Close))
+        assertEquals("action=media&cmd=pause", PlayerQueries.of(PlayerCommand.Pause))
     }
 
     @Test

@@ -11,6 +11,7 @@ class LibraryRulesTest {
     fun duneAccusativeBecomesNominative() {
         assertEquals("дюна", LibraryRules.normalizeTitle("Дюну"))
         assertEquals("дюна", LibraryRules.normalizeTitle("Дюна"))
+        assertEquals("книга илая", LibraryRules.normalizeTitle("Книгу Илая"))
     }
 
     @Test
@@ -128,6 +129,63 @@ class LibraryRulesTest {
         assertTrue(update.markedWatched)
         assertTrue(update.items.single().watched)
         assertTrue(update.history.single().finished)
+    }
+
+    @Test
+    fun aStaleOkTitleUpdatesTheOpenedFilm() {
+        val film = HistoryEntry(
+            id = "h",
+            title = "Интерстеллар",
+            packageName = "org.smarttube.stable",
+            positionMs = 1_000L,
+            durationMs = 5_000_000L,
+            lastSeen = 10L,
+        )
+        val update = LibraryBook.notePlayback(
+            history = listOf(film),
+            items = emptyList(),
+            sample = PlaySample("org.smarttube.stable", "OK", 5_000L, 5_000_000L),
+            now = 20L,
+            id = { "new" },
+        )
+        assertEquals(1, update.history.size)
+        assertEquals("Интерстеллар", update.history.single().title)
+        assertEquals(5_000L, update.history.single().positionMs)
+        val empty = LibraryBook.notePlayback(
+            history = emptyList(),
+            items = emptyList(),
+            sample = PlaySample("org.smarttube.stable", "OK", 5_000L, 5_000_000L),
+            now = 20L,
+            id = { "new" },
+        )
+        assertTrue(empty.history.isEmpty())
+        val short = LibraryBook.notePlayback(
+            history = emptyList(),
+            items = emptyList(),
+            sample = PlaySample("org.smarttube.stable", "Hi", 5_000L, 5_000_000L),
+            now = 20L,
+            id = { "new" },
+        )
+        assertTrue(short.history.isEmpty())
+        val kept = LibraryBook.notePlayback(
+            history = listOf(film),
+            items = emptyList(),
+            sample = PlaySample("org.smarttube.stable", "OK", 1_000L, 1_000L),
+            now = 30L,
+            id = { "new" },
+        )
+        assertEquals(listOf(film), kept.history)
+    }
+
+    @Test
+    fun theListHintsThatALongPressOpensActions() {
+        val cards = LibraryCards.watchBoard(
+            listOf(WatchItem(id = "1", title = "Дюна")),
+            expanded = false,
+            badges = emptyMap(),
+        )
+        assertEquals("hint", cards.last().type)
+        assertEquals("Долгое ОК — действия", cards.last().title)
     }
 
     private fun entry(title: String, seen: Long): HistoryEntry {

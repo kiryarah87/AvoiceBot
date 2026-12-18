@@ -12,6 +12,8 @@ internal data class ControlBody(
     val state: String? = null,
     val title: String? = null,
     val reason: String? = null,
+    val url: String? = null,
+    val approx: Boolean = false,
 )
 
 internal object ControlBodies {
@@ -32,6 +34,11 @@ internal object ControlBodies {
             state = map["state"] as? String,
             title = map["title"] as? String,
             reason = map["reason"] as? String,
+            url = (map["url"] as? String)
+                ?: (map["open_url"] as? String)
+                ?: (map["history_url"] as? String)
+                ?: (map["watch_url"] as? String),
+            approx = map["approx"] == true,
         )
     }
 

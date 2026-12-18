@@ -26,6 +26,11 @@ class LibraryCommandTest {
             "запомни это" to LibraryCommand.AddCurrent,
             "отложи это" to LibraryCommand.AddCurrent,
             "отложи это на потом" to LibraryCommand.AddCurrent,
+            "добавь их в список" to LibraryCommand.AddCurrent,
+            "добавь его в список" to LibraryCommand.AddCurrent,
+            "добавь её в вишлист" to LibraryCommand.AddCurrent,
+            "запомни эти" to LibraryCommand.AddCurrent,
+            "добавь их звёздный час в список" to LibraryCommand.Add("их звездный час"),
             "что посмотреть" to LibraryCommand.Show,
             "покажи список" to LibraryCommand.Show,
             "покажи мой список" to LibraryCommand.Show,
@@ -63,6 +68,12 @@ class LibraryCommandTest {
             "продолжи сериал" to LibraryCommand.ResumeLatest,
             "продолжи смотреть фильм" to LibraryCommand.ResumeLatest,
             "играй фильм" to LibraryCommand.ResumeLatest,
+            "продолжи" to LibraryCommand.ResumeLatest,
+            "продолжи просмотр" to LibraryCommand.ResumeLatest,
+            "продолжить просмотр" to LibraryCommand.ResumeLatest,
+            "продолжай смотреть" to LibraryCommand.ResumeLatest,
+            "играть дальше" to LibraryCommand.ResumeLatest,
+            "resume" to LibraryCommand.ResumeLatest,
             "продолжи смотреть Дюну" to LibraryCommand.ResumeTitle("дюну"),
             "продолжи Дюну" to LibraryCommand.ResumeTitle("дюну"),
             "продолжи фильм Дюна" to LibraryCommand.ResumeTitle("дюна"),
@@ -95,6 +106,13 @@ class LibraryCommandTest {
             LibraryCommands.parse("добавь в список Книгу Илая"),
         )
         assertEquals(LibraryCommand.Show, LibraryCommands.parse("какое у меня сейчас вишнист"))
+        assertEquals(LibraryCommand.Remove("книгу илая"), LibraryCommands.parse("убери из списка Книгу Илая"))
+        assertEquals(LibraryCommand.Remove("книгу илая"), LibraryCommands.parse("удали из вишлиста Книгу Илая"))
+        assertEquals(
+            LibraryCommand.Remove("книгу илая"),
+            LibraryCommands.parse("удали фильм Книгу Илая", listOf("Книга Илая")),
+        )
+        assertNull(LibraryCommands.parse("удали фильм Матрица"))
         assertEquals(LibraryCommand.Remove("дюну"), LibraryCommands.parse("убери дюну из виш листа"))
         assertEquals(LibraryCommand.Add("дюну"), LibraryCommands.parse("добавь Дюну в wish list"))
         assertEquals(LibraryCommand.Add("дюну"), LibraryCommands.parse("добавь Дюну в wishlist"))
@@ -121,9 +139,10 @@ class LibraryCommandTest {
         assertNull(LibraryCommands.parse("открой лампу"))
         assertNull(LibraryCommands.parse("поставь чайник"))
         assertNull(LibraryCommands.parse("включи ютуб"))
-        assertNull(LibraryCommands.parse("продолжи"))
+        assertEquals(LibraryCommand.ResumeLatest, LibraryCommands.parse("продолжи"))
         assertNull(LibraryCommands.parse("играй"))
         assertNull(LibraryCommands.parse("играй дальше"))
+        assertEquals(LibraryCommand.ResumeLatest, LibraryCommands.parse("играть дальше"))
         assertEquals(PlayerCommand.Resume, PlayerCommands.parse("продолжи"))
         assertEquals(PlayerCommand.Resume, PlayerCommands.parse("играй"))
         assertEquals(PlayerCommand.Resume, PlayerCommands.parse("продолжи фильм"))

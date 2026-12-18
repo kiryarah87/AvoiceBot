@@ -980,9 +980,18 @@ def _list_norm(text):
     return re.sub(r"\s+", " ", t).strip()
 
 
+# «удали фильм Книга Илая» / «убери сериал …»: a remove verb followed by a type word and a title, with no
+# list word. The app 1.2.4 forwards this to the bridge, which used to answer with YouTube results.
+_LIST_REMOVE_TYPED = re.compile(r"^(?:пожалуйста )?(?:убери|убрать|удали|удалить|вычеркни|исключи)\s+"
+                               r"(?:этот |эту |это )?(?:фильм|фильма|сериал|сериала|мультфильм|кино|видео)\s+\S+")
+_HISTORY_WORD = re.compile(r"\bистори\w*")
+
+
 def list_intent(text):
     """'add' / 'remove' for a watchlist change, 'show' for a question about my list, else None."""
     t = _list_norm(text)
+    if t and not _LIST_WORD.search(t) and _LIST_REMOVE_TYPED.search(t) and not _HISTORY_WORD.search(t):
+        return "remove"
     if not t or not _LIST_WORD.search(t):
         return None
     if _LIST_ADD.search(t):
@@ -1008,6 +1017,73 @@ def list_intent_answer(intent, context):
     if not titles:
         return "Список пуст.", []
     return "В вашем списке: %s." % ", ".join("«%s»" % x for x in titles), []
+
+
+# ---------------------------------------------------------------- player commands the app handles itself
+# v1.2.5 backstop: player phrases that slipped past the app parser («продолжить просмотр», «сделай
+# погромче», «перемотай …») must not be searched as titles in the apps. The bridge cannot control the
+# player, so it answers without cards.
+PLAYER_CMD_REPLY = "Это команда плеера. Если плеер не отреагировал, повторите команду короче: «продолжи», «пауза», «громче»."
+_PC_POLITE = r"(?:(?:пожалуйста|можно|давай|а|ну|слушай)\s+)*"
+_PC_TAIL = r"(?:\s+(?:пожалуйста|плиз))?"
+_PLAYER_CMD = re.compile(
+    "^" + _PC_POLITE + "(?:"
+    r"(?:продолжи|продолжить|продолжай|возобнови|возобновить)(?:\s+(?:просмотр|смотреть|воспроизведение|видео|фильм|сериал))?"
+    r"|продолж\w*\s+(?:просмотр|смотреть)"
+    r"|(?:играй|играть|воспроизведи)(?:\s+дальше)?"
+    r"|(?:сними|снять)\s+(?:с\s+)?паузу|play|resume|continue"
+    r"|(?:поставь\s+|поставить\s+)?(?:на\s+)?пауз[ауе]|pause"
+    r"|стоп|stop|останов(?:и|ись|ить|ите)(?:\s+(?:видео|фильм|воспроизведение))?"
+    r"|(?:сделай|сделать|прибавь|прибавить|добавь|убавь|убавить)?\s*(?:звук\s+)?(?:по)?(?:громче|тише)(?:\s+звук)?"
+    r"|(?:сделай|сделать)\s+звук\s+(?:по)?(?:громче|тише)"
+    r"|(?:прибавь|убавь|увеличь|уменьши)\s+(?:звук|громкость)"
+    r"|(?:выключи|включи)\s+звук"
+    r"|перемотай\b.*|перемотать\b.*|промотай\b.*|промотать\b.*|отмотай\b.*|мотай\b.*|перемотка\b.*"
+    r"|(?:следующая|следующую|предыдущая|предыдущую|прошлая|прошлую)\s+(?:серия|серию)"
+    r"|сколько\s+(?:осталось|уже\s+идет|идет)(?:\s+времени)?"
+    r")" + _PC_TAIL + "$")
+
+
+def player_command_phrase(text):
+    t = (text or "").lower().replace("ё", "е")
+    t = "".join(ch if (ch.isalnum() or ch.isspace()) else " " for ch in t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return bool(t) and bool(_PLAYER_CMD.match(t))
+
+
+# ---------------------------------------------------------------- English titles -> Russian via TMDB
+_LATIN_TITLE = re.compile(r"^[A-Za-z0-9 .:'&,!?\-]+$")
+_EN_STOP = {"the", "a", "an", "of", "and"}
+
+
+def english_title_ru(q):
+    """If q is a Latin-script title, return its Russian TMDB title (e.g. Interstellar -> Интерстеллар), else None."""
+    q = (q or "").strip()
+    if not q or not _LATIN_TITLE.match(q) or not re.search(r"[A-Za-z]", q):
+        return None
+    want = norm(q)
+    try:
+        cands = [m for m in _tmdb_candidates(q) if m.get("media_type") in (None, "movie", "tv")]
+    except Exception as e:
+        log("english title tmdb fail", q, type(e).__name__)
+        return None
+    best, best_key = None, None
+    for m in cands:
+        names = [m.get("original_title"), m.get("original_name"), m.get("title"), m.get("name")]
+        sim = max((_sim(want, n) for n in names if n), default=0.0)
+        if sim < 0.8:
+            continue
+        orig = norm(m.get("original_title") or m.get("original_name") or "")
+        key = (1 if abs(sim - 1.0) < 1e-9 else 0, 1 if orig == want else 0, m.get("popularity") or 0)
+        if best_key is None or key > best_key:
+            best, best_key = m, key
+    if best is None:
+        return None
+    ru = (best.get("title") or best.get("name") or "").strip()
+    if not ru or not re.search(r"[А-Яа-яЁё]", ru) or norm(ru) == want:
+        return None
+    log("english title", q, "->", ru, "tmdb=%s" % best.get("id"))
+    return ru
 
 
 # ---------------------------------------------------------------- routing
@@ -1465,10 +1541,19 @@ def answer(text, context=None):
         if r is not None:
             log("title lookup route", t)
             return r
+    # 2d. player-command phrases that the app did not handle locally: never search them as titles
+    if player_command_phrase(t):
+        log("player command route", t)
+        return PLAYER_CMD_REPLY, []
     # 3. title search across apps (short phrases, «найди …»)
     q = clean_query(t)
     if not coll_phrase and not mood:
         q = split_type_prefix(q)[1]  # «фильм Матрица» searches providers for «Матрица»
+    # 2e. English title: look up the Russian title in TMDB before searching the apps
+    if not coll_phrase and not mood and len(q.split()) <= 6:
+        ru = english_title_ru(q)
+        if ru:
+            q = ru
     words = q.split()
     if not coll_phrase and not mood and (FILLER_RE.match(t) or len(words) <= 4):
         films, yts, found_in = apps_search(q)

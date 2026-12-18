@@ -157,6 +157,7 @@ class VoiceBotApp : Application() {
             playbackKick?.invoke()
         }
         session.start()
+        appCatalog.warmInstalled()
         appCatalog.warmProviders()
         SpeechInput.probe(this)
         Log.i(Logx.TAG, "voiceBot started. ${mailbox.describe()}")

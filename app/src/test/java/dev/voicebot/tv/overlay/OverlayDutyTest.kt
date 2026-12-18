@@ -21,12 +21,11 @@ class OverlayDutyTest {
     }
 
     @Test
-    fun microphoneTypeStaysWhileThePanelIsOpenOrSpeechIsActive() {
-        assertFalse(OverlayDuty.holdMicrophone(listening = false, panelVisible = false))
-        assertTrue(OverlayDuty.holdMicrophone(listening = true, panelVisible = false))
-        assertTrue(OverlayDuty.holdMicrophone(listening = false, panelVisible = true))
-        assertTrue(OverlayDuty.holdMicrophone(listening = true, panelVisible = true))
-        assertTrue(OverlayDuty.holdMicrophone(listening = false, panelVisible = false, armed = true))
+    fun microphoneTypeIsOnlyWhileListeningOrAboutToListen() {
+        assertFalse(OverlayDuty.holdMicrophone(listening = false))
+        assertTrue(OverlayDuty.holdMicrophone(listening = true))
+        assertTrue(OverlayDuty.holdMicrophone(listening = false, armed = true))
+        assertTrue(OverlayDuty.holdMicrophone(listening = true, armed = true))
     }
 
     @Test

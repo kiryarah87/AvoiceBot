@@ -4,6 +4,8 @@ import android.content.Context
 import android.os.Handler
 import android.os.SystemClock
 import dev.voicebot.tv.player.PlayerControl
+import dev.voicebot.tv.player.PlayerMessages
+import dev.voicebot.tv.player.ResumeHit
 import dev.voicebot.tv.protocol.Protocol
 import dev.voicebot.tv.protocol.ResultCard
 import dev.voicebot.tv.protocol.ServerReply
@@ -201,34 +203,28 @@ internal class LibraryCenter(
     }
 
     private fun addCurrent(fromPill: Boolean, spoken: String) {
-        val card = host.card()
-        if (card != null && usable(card)) {
-            val saved = store.add(fromCard(card, card.title))
-            say(fromPill, spoken, if (saved == null) ALREADY else LibraryRules.added(saved.title, saved.year), 1_200L)
+        val shown = LibraryAdd.shown(visibleResults(), LibraryAdd.want(spoken))
+        if (shown.isNotEmpty()) {
+            addWorks(shown, fromPill, spoken)
             return
         }
-        jobs.execute {
-            val body = try {
-                player.readStatus()
-            } catch (_: Exception) {
-                null
-            }
-            main.post {
-                val title = body?.title?.takeIf { body.ok && body.state != "none" && !it.isNullOrBlank() }
-                if (title == null) {
-                    say(fromPill, spoken, UNKNOWN, 2_000L)
-                } else {
-                    val kind = if (LibraryRules.isYoutube(null, body.packageName)) KIND_YOUTUBE else KIND_FILM
-                    val saved = store.add(blank(titled(title)).copy(packageName = body.packageName, kind = kind))
-                    say(
-                        fromPill,
-                        spoken,
-                        if (saved == null) ALREADY else LibraryRules.added(saved.title, saved.year),
-                        1_200L,
-                    )
-                }
-            }
+        val card = host.card()?.takeIf { usable(it) }
+        if (card == null) {
+            say(fromPill, spoken, UNKNOWN, 2_000L)
+            return
         }
+        val saved = store.add(fromCard(card, card.title))
+        say(fromPill, spoken, if (saved == null) ALREADY else LibraryRules.added(saved.title, saved.year), 1_200L)
+    }
+
+    private fun addWorks(cards: List<ResultCard>, fromPill: Boolean, spoken: String) {
+        val saved = cards.mapNotNull { store.add(fromCard(it, it.title)) }
+        val text = when {
+            saved.isEmpty() -> ALREADY
+            saved.size == 1 -> LibraryRules.added(saved.first().title, saved.first().year)
+            else -> "⭐ В списке: " + saved.joinToString(", ") { it.title }
+        }
+        say(fromPill, spoken, text, 1_200L)
     }
 
     private fun show(spoken: String) {
@@ -304,6 +300,31 @@ internal class LibraryCenter(
     }
 
     private fun resumeLatest(title: String?, fromPill: Boolean, spoken: String) {
+        if (title != null) {
+            showResume(title, fromPill, spoken)
+            return
+        }
+        val stamp = host.generation()
+        jobs.execute {
+            val hit = try {
+                player.resumePausedOrReopen()
+            } catch (_: Exception) {
+                ResumeHit.Miss
+            }
+            main.post {
+                if (host.generation() != stamp) return@post
+                when (hit) {
+                    is ResumeHit.Handled -> {
+                        val hold = if (PlayerMessages.slow(hit.message)) 2_000L else 1_200L
+                        say(fromPill, spoken, hit.message, hold)
+                    }
+                    ResumeHit.Miss -> showResume(null, fromPill, spoken)
+                }
+            }
+        }
+    }
+
+    private fun showResume(title: String?, fromPill: Boolean, spoken: String) {
         val choice = LibraryRules.resumeChoice(store.history(), System.currentTimeMillis(), title)
         when (choice) {
             ResumeChoice.None -> host.confirm(NOTHING, 2_000L)
@@ -342,7 +363,7 @@ internal class LibraryCenter(
     }
 
     fun saveCard(card: ResultCard) {
-        if (card.type == "action" || card.type == "section") return
+        if (card.type == "action" || card.type == "section" || card.type == "hint") return
         if (!usable(card)) return
         say(false, "", LibrarySave.add(store, card), 1_200L)
     }
@@ -422,7 +443,7 @@ internal class LibraryCenter(
     }
 
     private fun usable(card: ResultCard): Boolean {
-        if (card.type == "action" || card.type == "section") return false
+        if (card.type == "action" || card.type == "section" || card.type == "hint") return false
         val url = card.openUrl.orEmpty()
         if (url.startsWith("library://clear") || url.startsWith("library://history-clear")) return false
         if (url.startsWith("library://toggle") || url.startsWith(SAVE)) return false

@@ -43,7 +43,7 @@ class CommandCenter(
     fun handle(text: String, onForward: () -> Unit = {}): Boolean {
         val gen = ++commandGen
         val rules = AliasTable.resolve(SettingsStore.read(context).appAliases)
-        val local = catalog.refresh()
+        val local = catalog.installed()
         val decision = AppCommands.decide(text, local, rules)
         if (decision is CommandDecision.Forward && decision.reason == "target-unresolved" && !catalog.providersFresh()) {
             onNarrate(context.getString(R.string.pill_searching), true)

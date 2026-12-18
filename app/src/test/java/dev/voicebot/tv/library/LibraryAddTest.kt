@@ -70,6 +70,44 @@ class LibraryAddTest {
     }
 
     @Test
+    fun theSameFilmInThreeAppsIsOneWork() {
+        val zona = ResultCard(
+            type = "film",
+            title = "Дюна",
+            subtitle = "2021",
+            sourcePackage = "mobi.zona",
+            openUrl = "intent://zona",
+        )
+        val lampa = ResultCard(
+            type = "film",
+            title = "Дюна (2021)",
+            subtitle = "фильм",
+            sourcePackage = "top.rootu.lampa",
+            openUrl = "https://www.themoviedb.org/movie/438631",
+            imageUrl = "https://image.tmdb.org/t/p/w342/dune.jpg",
+        )
+        val num = ResultCard(
+            type = "film",
+            title = "Дюну",
+            subtitle = "2021",
+            sourcePackage = "com.num.app",
+        )
+        val choice = LibraryAdd.pick("Дюна", AddWant.FILM, emptyList(), listOf(zona, lampa, num))
+        assertTrue(choice is AddChoice.One)
+        assertEquals("438631", LibraryRules.tmdbId((choice as AddChoice.One).card.openUrl, choice.card.imageUrl))
+    }
+
+    @Test
+    fun differentYearsAndASequelStayApart() {
+        val old = ResultCard(type = "film", title = "Дюна", subtitle = "1984", sourcePackage = "mobi.zona")
+        val neu = ResultCard(type = "film", title = "Дюна", subtitle = "2021", sourcePackage = "top.rootu.lampa")
+        val part = ResultCard(type = "film", title = "Дюна: Часть вторая", subtitle = "2024", sourcePackage = "com.num.app")
+        val choice = LibraryAdd.pick("Дюна", AddWant.FILM, emptyList(), listOf(old, neu, part))
+        assertTrue(choice is AddChoice.Several)
+        assertEquals(3, (choice as AddChoice.Several).cards.size)
+    }
+
+    @Test
     fun anEmptyWhatToWatchAsksForARecommendation() {
         assertTrue(LibraryAdd.recommendsWhenEmpty("что посмотреть"))
         assertTrue(LibraryAdd.recommendsWhenEmpty("Что посмотреть?"))

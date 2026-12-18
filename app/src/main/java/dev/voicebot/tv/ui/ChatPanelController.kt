@@ -57,6 +57,7 @@ class ChatPanelController(
     private val appIcons = AppIcons(root.context)
     private val cards = mutableListOf<View>()
     private val actionViews = mutableListOf<View>()
+    private var actionRow: ItemCardBinding? = null
     private val cardPool = ArrayDeque<ItemCardBinding>()
     private val scrollGate = PanelScroll()
     private var scrollTask: Runnable? = null
@@ -373,6 +374,10 @@ class ChatPanelController(
                     }
                     cursor += 1
                 }
+            } else if (card.type == "hint") {
+                job.actionLine = null
+                row.cardList.addView(addHint(context, card.title))
+                cursor += 1
             } else {
                 job.actionLine = null
                 val view = if (card.type == "section") {
@@ -751,6 +756,7 @@ class ChatPanelController(
         binding.messageContainer.removeAllViews()
         cards.clear()
         actionViews.clear()
+        actionRow = null
         rendered = null
         renderedInterim = null
     }
@@ -968,6 +974,18 @@ class ChatPanelController(
         }
     }
 
+    private fun addHint(context: android.content.Context, text: String): TextView {
+        return TextView(context).apply {
+            this.text = text
+            textSize = 12f
+            setTextColor(context.getColor(R.color.text_muted))
+            setPadding(0, dp(6), 0, dp(2))
+            isFocusable = false
+            isClickable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+    }
+
     private fun addSection(context: android.content.Context, card: ResultCard): TextView {
         return TextView(context).apply {
             tag = card
@@ -1002,7 +1020,11 @@ class ChatPanelController(
 
     private fun showCardActions(row: ItemCardBinding, card: ResultCard) {
         hideCardActions()
+        actionRow = row
+        row.sourceName.visibility = View.GONE
+        row.sourceIcon.visibility = View.GONE
         row.markWatched.setImageResource(R.drawable.ic_check)
+        row.removeItem.setImageResource(R.drawable.ic_trash)
         row.markWatched.visibility = View.VISIBLE
         row.removeItem.visibility = View.VISIBLE
         row.markWatched.id = View.generateViewId()
@@ -1014,12 +1036,19 @@ class ChatPanelController(
         actionViews += row.removeItem
         focusShown(row.markWatched)
         row.markWatched.contentDescription = binding.root.context.getString(R.string.mark_watched) + " " + card.title
+        row.removeItem.contentDescription = binding.root.context.getString(R.string.remove_item) + " " + card.title
     }
 
     private fun hideCardActions(): Boolean {
+        val row = actionRow
+        actionRow = null
         if (actionViews.isEmpty()) return false
         actionViews.forEach { it.visibility = View.GONE }
         actionViews.clear()
+        if (row != null && row.root.isAttachedToWindow) {
+            if (row.sourceIcon.drawable != null) row.sourceIcon.visibility = View.VISIBLE
+            else if (!row.sourceName.text.isNullOrBlank()) row.sourceName.visibility = View.VISIBLE
+        }
         return true
     }
 

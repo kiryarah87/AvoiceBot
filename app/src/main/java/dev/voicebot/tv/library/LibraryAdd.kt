@@ -81,12 +81,45 @@ internal object LibraryAdd {
                 if (loneCatalog && only != null && isCatalog(only)) AddChoice.One(only) else AddChoice.None
             }
             is PickDecision.One -> AddChoice.One(pool[decision.index])
-            is PickDecision.Several -> AddChoice.Several(decision.indexes.map { pool[it] })
+            is PickDecision.Several -> {
+                val works = collapse(decision.indexes.map { pool[it] })
+                val only = works.singleOrNull()
+                if (only != null) AddChoice.One(only) else AddChoice.Several(works)
+            }
         }
     }
 
+    /** Previous result cards, one row per work. Pronouns such as «их» are not a title. */
+    fun shown(cards: List<ResultCard>, want: AddWant): List<ResultCard> {
+        return collapse(prefer(cards.filter { acceptable(it, want) }, want))
+    }
+
+    /** Same TMDB id, or the same title and year, across apps. Conflicting years stay apart. */
+    fun collapse(cards: List<ResultCard>): List<ResultCard> {
+        val kept = mutableListOf<ResultCard>()
+        for (card in cards) {
+            val index = kept.indexOfFirst { sameWork(it, card) }
+            if (index < 0) kept += card
+            else if (richer(card, kept[index])) kept[index] = card
+        }
+        return kept
+    }
+
+    fun sameWork(left: ResultCard, right: ResultCard): Boolean {
+        val leftId = LibraryRules.tmdbId(left.openUrl, left.imageUrl, left.subtitle, left.title)
+        val rightId = LibraryRules.tmdbId(right.openUrl, right.imageUrl, right.subtitle, right.title)
+        if (leftId != null && leftId == rightId) return true
+        val leftName = stem(left)
+        val rightName = stem(right)
+        if (leftName.isEmpty() || leftName != rightName) return false
+        val leftYear = LibraryRules.yearOf(left.title, left.subtitle)
+        val rightYear = LibraryRules.yearOf(right.title, right.subtitle)
+        if (leftYear != null && rightYear != null) return leftYear == rightYear
+        return true
+    }
+
     private fun acceptable(card: ResultCard, want: AddWant): Boolean {
-        if (card.type == "action" || card.type == "section") return false
+        if (card.type == "action" || card.type == "section" || card.type == "hint") return false
         if (card.title.isBlank()) return false
         if (isVideo(card) && want != AddWant.VIDEO) return false
         return true
@@ -116,6 +149,25 @@ internal object LibraryAdd {
     private fun isCatalog(card: ResultCard): Boolean {
         if (isVideo(card)) return false
         return isMovie(card) || isSeries(card) || LibraryRules.tmdbId(card.openUrl, card.imageUrl, card.subtitle) != null
+    }
+
+    private fun stem(card: ResultCard): String {
+        return LibraryRules.normalizeTitle(card.title)
+            .replace(Regex("""\b(?:19|20)\d{2}\b"""), " ")
+            .trim()
+            .replace(Regex(" +"), " ")
+    }
+
+    private fun richer(next: ResultCard, current: ResultCard): Boolean {
+        fun score(card: ResultCard): Int {
+            var value = 0
+            if (LibraryRules.tmdbId(card.openUrl, card.imageUrl, card.subtitle, card.title) != null) value += 4
+            if (!card.openUrl.isNullOrBlank()) value += 2
+            if (!card.imageUrl.isNullOrBlank()) value += 1
+            if (LibraryRules.yearOf(card.title, card.subtitle) != null) value += 1
+            return value
+        }
+        return score(next) > score(current)
     }
 
     private val videoWords = setOf("видео", "ролик", "ютуб", "ютубе", "youtube")

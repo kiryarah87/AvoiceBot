@@ -1,6 +1,6 @@
 package dev.voicebot.tv.library
 
-/** Local watchlist and resume phrases. Anything else, including bare «продолжи», is null. */
+/** Local watchlist and resume phrases. A bare «играй» stays null so the player can unpause. */
 internal sealed class LibraryCommand {
     data class Add(val title: String) : LibraryCommand()
     data object AddCurrent : LibraryCommand()
@@ -18,8 +18,13 @@ internal sealed class LibraryCommand {
 
 internal object LibraryCommands {
     private val playerAlone = setOf(
-        "продолжи", "продолжить", "продолжай", "играй", "играть", "дальше", "воспроизведи",
+        "играй", "играть", "дальше", "воспроизведи", "воспроизвести",
     )
+    private val resumeNouns = setOf("просмотр", "смотреть", "видео", "фильм")
+    private val resumeBare = Regex(
+        """^(?:продолж(?:и|ить|ай)(?:\s+(?:просмотр|смотреть|видео|фильм))?|играть дальше|resume)$""",
+    )
+    private val shownPronouns = setOf("их", "его", "ее", "это", "эти")
     private val resumeLatest = setOf(
         "продолжи смотреть",
         "что я смотрел",
@@ -158,15 +163,15 @@ internal object LibraryCommands {
         "в список ",
     ).sortedByDescending { it.length }
 
-    fun parse(raw: String): LibraryCommand? {
+    fun parse(raw: String, listed: Collection<String> = emptyList()): LibraryCommand? {
         val text = normalize(raw)
         if (text.isEmpty() || text in playerAlone) return null
         history(text)?.let { return it }
         if (text in pick) return LibraryCommand.Pick
         if (isShow(text)) return LibraryCommand.Show
         if (text in clear) return LibraryCommand.Clear
-        if (text in addCurrent) return LibraryCommand.AddCurrent
-        removeTitle(text)?.let { return LibraryCommand.Remove(it) }
+        if (text in addCurrent || shownPronoun(text)) return LibraryCommand.AddCurrent
+        removeTitle(text, listed)?.let { return LibraryCommand.Remove(it) }
         watchedTitle(text)?.let { return LibraryCommand.Watched(it) }
         addTitle(text)?.let { return LibraryCommand.Add(it) }
         return null
@@ -202,16 +207,35 @@ internal object LibraryCommands {
         historyRemove(text)?.let { return LibraryCommand.HistoryRemove(it) }
         if (text in clearHistory) return LibraryCommand.ClearHistory
         if (text in historyWeek) return LibraryCommand.HistoryWeek
-        if (text in resumeLatest) return LibraryCommand.ResumeLatest
-        val prefixed = listOf("продолжи смотреть ", "продолжи фильм ", "продолжи сериал ")
+        if (text in resumeLatest || resumeBare.matches(text)) return LibraryCommand.ResumeLatest
+        val prefixed = listOf(
+            "продолжи смотреть ",
+            "продолжить смотреть ",
+            "продолжай смотреть ",
+            "продолжи фильм ",
+            "продолжить фильм ",
+            "продолжай фильм ",
+            "продолжи сериал ",
+            "продолжить сериал ",
+            "продолжай сериал ",
+            "продолжи видео ",
+            "продолжить видео ",
+            "продолжай видео ",
+            "продолжи просмотр ",
+            "продолжить просмотр ",
+            "продолжай просмотр ",
+        )
         for (prefix in prefixed) {
             if (!text.startsWith(prefix)) continue
             val title = cleanTitle(text.removePrefix(prefix))
-            if (title.isNotEmpty()) return LibraryCommand.ResumeTitle(title)
+            if (title.isEmpty() || title in resumeNouns) return LibraryCommand.ResumeLatest
+            return LibraryCommand.ResumeTitle(title)
         }
-        if (text.startsWith("продолжи ")) {
-            val title = cleanTitle(text.removePrefix("продолжи "))
-            if (title.isNotEmpty()) return LibraryCommand.ResumeTitle(title)
+        for (stem in listOf("продолжи ", "продолжить ", "продолжай ")) {
+            if (!text.startsWith(stem)) continue
+            val title = cleanTitle(text.removePrefix(stem))
+            if (title.isEmpty() || title in resumeNouns) return LibraryCommand.ResumeLatest
+            return LibraryCommand.ResumeTitle(title)
         }
         return null
     }
@@ -224,11 +248,38 @@ internal object LibraryCommands {
         return null
     }
 
-    private fun removeTitle(text: String): String? {
-        val match = Regex(
+    private fun removeTitle(text: String, listed: Collection<String>): String? {
+        val tail = Regex(
             """^(?:убери|удали)\s+(.+?)\s+из\s+(?:списка|список|вишлиста|вишлист)$""",
+        ).matchEntire(text)
+        if (tail != null) return cleanTitle(tail.groupValues[1]).ifEmpty { null }
+        val head = Regex(
+            """^(?:убери|удали)\s+из\s+(?:списка|вишлиста|вишлист)\s+(.+)$""",
+        ).matchEntire(text)
+        if (head != null) return cleanTitle(head.groupValues[1]).ifEmpty { null }
+        val kind = Regex(
+            """^(?:убери|удали)\s+(?:фильм|сериал|кино)\s+(.+)$""",
         ).matchEntire(text) ?: return null
-        return cleanTitle(match.groupValues[1]).ifEmpty { null }
+        val title = cleanTitle(kind.groupValues[1])
+        if (title.isEmpty()) return null
+        val known = listed.any { LibraryRules.exactTitle(it, title) || LibraryRules.sameTitle(it, title) }
+        return if (known) title else null
+    }
+
+    private fun shownPronoun(text: String): Boolean {
+        val raw = when {
+            text.startsWith("добавь ") -> {
+                val rest = text.removePrefix("добавь ")
+                stripDestination(rest) ?: rest
+            }
+            text.startsWith("запомни ") -> text.removePrefix("запомни ")
+            text.startsWith("хочу посмотреть ") -> text.removePrefix("хочу посмотреть ")
+            text.startsWith("отложи ") && text.endsWith(" на потом") ->
+                text.removePrefix("отложи ").removeSuffix(" на потом")
+            text == "отложи это" -> "это"
+            else -> return false
+        }
+        return cleanTitle(raw) in shownPronouns
     }
 
     private fun watchedTitle(text: String): String? {
@@ -242,22 +293,22 @@ internal object LibraryCommands {
         if (text.startsWith("добавь ")) {
             val rest = text.removePrefix("добавь ")
             val title = cleanTitle(stripDestination(rest) ?: return null)
-            if (title.isEmpty() || title == "это") return null
+            if (title.isEmpty() || title in shownPronouns) return null
             return title
         }
         if (text.startsWith("запомни ")) {
             val title = cleanTitle(text.removePrefix("запомни "))
-            if (title.isEmpty() || title == "это") return null
+            if (title.isEmpty() || title in shownPronouns) return null
             return title
         }
         if (text.startsWith("хочу посмотреть ")) {
             val title = cleanTitle(text.removePrefix("хочу посмотреть "))
-            if (title.isEmpty() || title == "это" || title.startsWith("из ")) return null
+            if (title.isEmpty() || title in shownPronouns || title.startsWith("из ")) return null
             return title
         }
         if (text.startsWith("отложи ") && text.endsWith(" на потом")) {
             val title = cleanTitle(text.removePrefix("отложи ").removeSuffix(" на потом"))
-            if (title.isEmpty() || title == "это") return null
+            if (title.isEmpty() || title in shownPronouns) return null
             return title
         }
         return null

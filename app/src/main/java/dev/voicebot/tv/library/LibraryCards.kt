@@ -23,8 +23,11 @@ internal object LibraryCards {
             )
             if (expanded) seen.forEach { cards += row(it, badges) }
         }
+        cards += ResultCard(type = "hint", title = LONG_PRESS_HINT)
         return cards
     }
+
+    const val LONG_PRESS_HINT = "Долгое ОК — действия"
 
     fun suggestion(item: WatchItem): ResultCard {
         val year = yearText(item)

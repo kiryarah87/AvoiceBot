@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.system.measureTimeMillis
 
 class AppCommandTest {
     private val rules = AliasTable.defaults()
@@ -192,6 +193,27 @@ class AppCommandTest {
         val strong = CardPick.pick(cards, "org.smarttube.stable", "Смешные собаки", "смешные собаки", null, true)
         assertEquals("bbbbbbbbbbb", strong?.card?.videoId)
         assertNull(CardPick.pick(emptyList(), "com.lampa.tv", "Матрица", "матрица", null, false))
+    }
+
+    @Test
+    fun aYouTubeSearchReachesTheBridgeWithoutScoringEveryApp() {
+        val catalog = (1..400).map { index ->
+            KnownApp("app.box.$index", "Приложение $index", index % 2 == 0)
+        } + listOf(
+            KnownApp("org.smarttube.stable", "SmartTube", true),
+            KnownApp("com.google.android.youtube.tv", "YouTube", true),
+        )
+        assertEquals(402, catalog.size)
+        Fuzzy.score("a", "b")
+        TextFold.forms("ютуб")
+        val phrase = "найди на ютубе смешные видео про котов"
+        var decision: CommandDecision = CommandDecision.Forward(phrase, "unset")
+        val elapsed = measureTimeMillis {
+            decision = AppCommands.decide(phrase, catalog, rules)
+        }
+        assertTrue(decision is CommandDecision.Forward)
+        assertEquals("video-search", (decision as CommandDecision.Forward).reason)
+        assertTrue("dispatch took ${elapsed}ms", elapsed < 200L)
     }
 
     private fun assertPackage(phrase: String, packageName: String) {

@@ -49,6 +49,20 @@ class AppCatalog(private val context: Context) {
         return ProviderCache.fresh(providersAt, now, providersOk)
     }
 
+    /** Package scan for the phrase path. A filled cache does not touch the package manager. */
+    fun installed(): List<KnownApp> {
+        val list = cached
+        if (list.isNotEmpty()) return list
+        return refresh()
+    }
+
+    /** Fills [installed] off the caller so the next phrase does not scan packages. */
+    fun warmInstalled() {
+        providerJobs.execute {
+            if (cached.isEmpty()) refresh()
+        }
+    }
+
     fun refresh(): List<KnownApp> {
         val found = linkedMapOf<String, KnownApp>()
         collect(Intent.CATEGORY_LEANBACK_LAUNCHER, leanback = true, found)
