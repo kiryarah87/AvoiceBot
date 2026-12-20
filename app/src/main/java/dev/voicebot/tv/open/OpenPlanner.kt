@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets
 data class OpenAttempt(
     val uri: String,
     val packageName: String?,
+    val action: String = OpenPlanner.VIEW_ACTION,
 )
 
 data class OpenPlan(
@@ -22,7 +23,10 @@ sealed class CardLaunch {
 
 object OpenPlanner {
     const val SMARTTUBE_PACKAGE = "org.smarttube.stable"
+    const val ZONA_PACKAGE = "mobi.zona"
+    const val VIEW_ACTION = "android.intent.action.VIEW"
     private val SAFE_VIDEO_ID = Regex("^[A-Za-z0-9_-]{1,64}$")
+    private val ZONA_MOVIE = Regex("""^/movie/([^/?#]+)""", RegexOption.IGNORE_CASE)
 
     /**
      * An openUrl that starts with "intent:" is launched with Intent.parseUri.
@@ -40,10 +44,27 @@ object OpenPlanner {
         return value.takeIf { it.startsWith("intent:") }
     }
 
+    fun zonaMovie(openUrl: String?): String? {
+        val value = openUrl?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("intent:") } ?: return null
+        val uri = try {
+            URI(value)
+        } catch (_: Exception) {
+            return null
+        }
+        val host = uri.host?.lowercase()?.removePrefix("www.") ?: return null
+        if (host != "mobi.zona") return null
+        val id = ZONA_MOVIE.find(uri.path.orEmpty())?.groupValues?.getOrNull(1)?.takeIf { it.isNotEmpty() }
+            ?: return null
+        return "https://mobi.zona/movie/$id"
+    }
+
     fun plan(card: ResultCard): OpenPlan? {
         val type = card.type.trim().lowercase()
+        zonaMovie(card.openUrl)?.let { movie ->
+            return OpenPlan(listOf(OpenAttempt(movie, ZONA_PACKAGE)))
+        }
         if (type == "film") {
-            return viewOnly(card.openUrl)
+            return viewOnly(card.openUrl, card.sourcePackage)
         }
         val videoId = card.videoId?.trim()?.takeIf { it.isNotEmpty() }
             ?: card.openUrl?.let(::extractYoutubeId)
@@ -53,15 +74,19 @@ object OpenPlanner {
             } else {
                 card.openUrl?.trim()?.takeIf { it.isNotEmpty() }
             } ?: return null
+            val source = card.sourcePackage?.trim()?.takeIf { it.isNotEmpty() }
+            if (source != null && source != SMARTTUBE_PACKAGE) {
+                return OpenPlan(listOf(OpenAttempt(watch, source)))
+            }
             val attempts = mutableListOf<OpenAttempt>()
             attempts += OpenAttempt(watch, SMARTTUBE_PACKAGE)
             if (videoId != null && SAFE_VIDEO_ID.matches(videoId)) {
                 attempts += OpenAttempt("vnd.youtube:$videoId", SMARTTUBE_PACKAGE)
             }
-            attempts += OpenAttempt(watch, null)
+            if (source == null) attempts += OpenAttempt(watch, null)
             return OpenPlan(attempts)
         }
-        return viewOnly(card.openUrl)
+        return viewOnly(card.openUrl, card.sourcePackage)
     }
 
     fun extractYoutubeId(url: String): String? {
@@ -94,9 +119,18 @@ object OpenPlanner {
         return null
     }
 
-    private fun viewOnly(url: String?): OpenPlan? {
+    private fun viewOnly(url: String?, sourcePackage: String?): OpenPlan? {
         val value = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return OpenPlan(listOf(OpenAttempt(value, null)))
+        val pkg = sourcePackage?.trim()?.takeIf { it.isNotEmpty() } ?: schemePackage(value)
+        return OpenPlan(listOf(OpenAttempt(value, pkg)))
+    }
+
+    private fun schemePackage(url: String): String? {
+        val scheme = url.substringBefore(':', missingDelimiterValue = "").lowercase()
+        return when (scheme) {
+            "seena" -> "com.seena.app"
+            else -> null
+        }
     }
 
     private fun encode(id: String): String {

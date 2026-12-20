@@ -129,7 +129,7 @@ class AppLauncher(private val context: Context) {
             OpenedMedia(
                 title = title,
                 packageName = packageName,
-                openUrl = intent?.toUri(Intent.URI_INTENT_SCHEME),
+                openUrl = LibraryRules.playableUrl(intent?.toUri(Intent.URI_INTENT_SCHEME)),
                 kind = if (LibraryRules.isYoutube(null, packageName)) KIND_YOUTUBE else KIND_FILM,
             ),
         )

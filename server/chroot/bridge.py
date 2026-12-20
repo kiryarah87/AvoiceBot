@@ -24,8 +24,15 @@ DEFAULTS = {
     "tmdb_api": "https://apitmdb.cub.red/3/",
     "tmdb_img": "https://imagetmdb.cub.red/t/p/w500",
     "max_cards": 12,
+    "use_acp": True,  # persistent background cursor-agent acp worker (falls back to one-shot cursor-agent)
+    "prefetch": True,  # VOI-22: pre-fetch facts of the item on screen in the background
+    # VOI-22: ACP model. Without the parameterized picker ACP ignores --model and runs the persisted
+    # selection (gpt-5.3-codex reasoning=medium). With it, model + parameters can be set per session.
+    "acp_model": "glm-5p3-flash",
+    "acp_model_params": {},  # GLM 5.3 Flash: option is "reasoning" (default high); reasoning_effort is rejected
 }
 LOG = "/var/log/voicebot-bridge.log"
+_V21_UNSET = object()
 JOBS = {}
 JOB_CONTEXT = {}  # job id -> normalized optional "context" from POST /v1/messages (kept out of the job JSON)
 JOBS_LOCK = threading.Lock()
@@ -194,10 +201,18 @@ def youtube(query, n=10):
         if _ydl is None:
             sys.path.insert(0, "/usr/local/bin/yt-dlp")
             import yt_dlp
+            # lang=ru: ask YouTube for Russian titles instead of auto-translated English ones
             _ydl = yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
-                                     "skip_download": True, "socket_timeout": 10})
+                                     "skip_download": True, "socket_timeout": 10,
+                                     "extractor_args": {"youtube": {"lang": ["ru"]}}})
         ydl = _ydl
-    info = ydl.extract_info("ytsearch%d:%s" % (n, query), download=False)
+    try:
+        info = ydl.extract_info("ytsearch%d:%s" % (n, query), download=False)
+    except Exception as e:
+        # VOI-24: YouTube may answer yt-dlp's Innertube search with HTTP 403 ("automated queries" block).
+        # Fall back to the public results page, which is still served normally.
+        log("youtube yt-dlp fail", type(e).__name__, repr(query), "-> html fallback")
+        return youtube_html(query, n)
     cards = []
     for e in info.get("entries") or []:
         vid = e.get("id")
@@ -216,6 +231,257 @@ def youtube(query, n=10):
                       "openUrl": "https://www.youtube.com/watch?v=" + vid, "videoId": vid})
     return cards
 
+
+
+# VOI-24: HTML fallback for YouTube search
+YT_UNAVAILABLE = "YouTube сейчас не отвечает на поиск, попробуйте позже."
+_YT_LATEST_RE = re.compile(r"\b(?:последн\w*|свеж\w*|новейш\w*|недавн\w*|нов(?:ый|ые|ых|ое|ая|еньк\w*)|latest|newest|recent)", re.I)
+_YT_INIT_RE = re.compile(r"(?:var\s+ytInitialData|window\[\"ytInitialData\"\])\s*=\s*")
+
+
+class YouTubeUnavailable(Exception):
+    """Both yt-dlp search and the HTML fallback failed."""
+
+
+def _yt_text(o):
+    if not isinstance(o, dict):
+        return ""
+    if o.get("simpleText"):
+        return str(o["simpleText"]).strip()
+    return "".join(str(r.get("text") or "") for r in o.get("runs") or []).strip()
+
+
+def yt_wants_latest(query):
+    """The phrase asks for the latest/new/fresh videos (checked on the query and on the original phrase)."""
+    phrase = getattr(CURRENT_JOB, "text", "") or ""
+    return bool(_YT_LATEST_RE.search(query or "") or _YT_LATEST_RE.search(phrase))
+
+
+def _yt_initial_data(page):
+    m = _YT_INIT_RE.search(page)
+    if not m:
+        raise ValueError("ytInitialData not found")
+    data, _ = json.JSONDecoder().raw_decode(page[m.end():])
+    return data
+
+
+def _yt_renderers(o, out):
+    if isinstance(o, dict):
+        v = o.get("videoRenderer")
+        if isinstance(v, dict):
+            out.append(v)
+        for k, val in o.items():
+            if k != "videoRenderer":
+                _yt_renderers(val, out)
+    elif isinstance(o, list):
+        for val in o:
+            _yt_renderers(val, out)
+    return out
+
+
+def youtube_html(query, n=10, latest=None):
+    """Search YouTube via https://www.youtube.com/results and return cards in the youtube() shape.
+    latest=True adds the upload-date sort (sp=CAI%3D). Raises YouTubeUnavailable on failure."""
+    if latest is None:
+        latest = yt_wants_latest(query)
+    url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(query) + "&hl=ru"
+    if latest:
+        url += "&sp=CAI%3D"
+    t0 = time.time()
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36",
+            "Accept-Language": "ru-RU,ru;q=0.9",
+            "Cookie": "PREF=hl%3Dru; CONSENT=YES+"})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            page = r.read().decode("utf-8", "replace")
+        renderers = _yt_renderers(_yt_initial_data(page), [])
+    except Exception as e:
+        log("youtube html fallback fail", type(e).__name__, repr(query))
+        raise YouTubeUnavailable(YT_UNAVAILABLE) from e
+    cards, seen = [], set()
+    for v in renderers:
+        vid = str(v.get("videoId") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or vid in seen:
+            continue
+        seen.add(vid)
+        bits = [_yt_text(v.get("ownerText")) or _yt_text(v.get("longBylineText")),
+                _yt_text(v.get("lengthText")),
+                _yt_text(v.get("viewCountText")) or _yt_text(v.get("shortViewCountText"))]
+        cards.append({"type": "youtube", "title": _yt_text(v.get("title")) or vid,
+                      "subtitle": " · ".join(b for b in bits if b) or None,
+                      "imageUrl": "https://i.ytimg.com/vi/%s/hqdefault.jpg" % vid,
+                      "openUrl": "https://www.youtube.com/watch?v=" + vid, "videoId": vid})
+        if len(cards) >= n:
+            break
+    log("youtube html fallback", repr(query), "latest=%s" % bool(latest), "%d cards" % len(cards),
+        "%.1fs" % (time.time() - t0))
+    return cards
+
+
+# ---------------------------------------------------------------- latest upload of a channel (v1.2.7)
+# «Включи последний коджи подкаст на ютубе»: plain ytsearch ranks by relevance and treats «последний» as a
+# keyword, so it returned an older episode. Here we detect the "latest upload" intent, resolve the channel and
+# read the first entries of its /videos tab (newest first, no Shorts).
+_ydl_tab = None
+
+_L_ADJ = (r"(?:сам(?:ый|ое|ая|ые)\s+)?(?:последн(?:ий|ее|яя|ие)|свеж(?:ий|ее|ая|ие)|нов(?:ый|ое|ая|ые)|"
+          r"новейш(?:ий|ее|ая)|недавн(?:ий|ее|яя))")
+_L_MEDIA = (r"(?:ролик\w*|видео|выпуск\w*|эпизод\w*|сери(?:я|ю|и)|подкаст\w*|стрим\w*|эфир\w*|трансляци\w*|"
+            r"интервью|обзор\w*|влог\w*)")
+_LATEST_RE = re.compile(
+    r"^(?:пожалуйста\s+)?(?:(?:включи|включить|запусти|запустить|поставь|поставить|открой|открыть|покажи|показать|"
+    r"найди|найти)(?:\s+мне)?\s+)?(?:мне\s+)?" + _L_ADJ + r"\s+(?:(?P<media>" + _L_MEDIA + r")\s+)?"
+    r"(?:(?:на\s+)?канал[аеу]?\s+|шоу\s+)?(?P<name>.+?)\s*$", re.I)
+_L_TOPIC = re.compile(r"^(?:про|о|об|обо|с|со|для|по)\s|\b(?:про|где|котор\w*)\b", re.I)
+_L_GENERIC = re.compile(
+    r"^(?:новост\w*|фильм\w*|кино|сериал\w*|мультик\w*|мультфильм\w*|музык\w*|песн\w*|клип\w*|трек\w*|прикол\w*|"
+    r"смешн\w*|юмор\w*|игр\w*|трейлер\w*|обзор\w*|рецепт\w*|выпуск\w*|ролик\w*|видео|подкаст\w*|стрим\w*|"
+    r"шоу|передач\w*|блогер\w*|канал\w*)$", re.I)
+_L_SIDE_CHANNEL = re.compile(r"shorts|шортс|нарезк|\bfan\b|фан\b|клипы|лучшее|moments|момент", re.I)
+
+
+def latest_intent(text):
+    """Channel/show name when a YouTube phrase asks for the latest upload of a channel, else None.
+    Topic phrases («последние новости», «новые ролики про собак») return None."""
+    t = (text or "").strip().strip(".!?")
+    t = YT_RE.sub(" ", t)
+    t = re.sub(r"\s+", " ", t).strip(" ,.")
+    m = _LATEST_RE.match(t)
+    if not m:
+        return None
+    name = m.group("name").strip(" ,.")
+    name = re.sub(r"^(?:канал[аеу]?|шоу|подкаста|блога|блогера)\s+", "", name, flags=re.I).strip(" ,.")
+    if not name or _L_TOPIC.search(name):
+        return None
+    words = norm(name).split()
+    if all(_L_GENERIC.match(w) for w in words):
+        return None
+    if not m.group("media") and len(words) > 5:
+        return None
+    return name
+
+
+def _yt_tab():
+    """yt-dlp instance for channel tabs: Russian titles, only the first 10 entries (fast, no full listing)."""
+    global _ydl_tab
+    with _ydl_lock:
+        if _ydl_tab is None:
+            sys.path.insert(0, "/usr/local/bin/yt-dlp")
+            import yt_dlp
+            _ydl_tab = yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
+                                         "skip_download": True, "socket_timeout": 10, "playlistend": 10,
+                                         "extractor_args": {"youtube": {"lang": ["ru"]}}})
+        return _ydl_tab
+
+
+def _yt_extract(ydl, url):
+    # serialize calls on one YoutubeDL instance
+    with _ydl_lock:
+        return ydl.extract_info(url, download=False)
+
+
+def find_channel(name):
+    """Resolve a spoken channel/show name to (channel_id, title). YouTube channel search ranked first, boosted by
+    the channels that own the top video results (robust to speech-recognition spelling like «коджи»)."""
+    def chan_search():
+        out = []
+        try:
+            url = "https://www.youtube.com/results?search_query=%s&sp=EgIQAg%%3D%%3D" % urllib.parse.quote(name)
+            for i, e in enumerate((_yt_extract(_yt_tab(), url).get("entries") or [])[:6]):
+                if (e.get("id") or "").startswith("UC"):
+                    out.append((e["id"], e.get("title") or e.get("channel") or "", i))
+        except Exception as ex:
+            log("channel search fail", type(ex).__name__)
+        return out
+
+    def video_votes():
+        votes = {}
+        try:
+            youtube(name, 1)  # make sure the shared instance exists
+            info = _yt_extract(_ydl, "ytsearch12:%s" % name)
+            for e in info.get("entries") or []:
+                cid = e.get("channel_id")
+                if cid:
+                    v = votes.setdefault(cid, [0, e.get("channel") or ""])
+                    v[0] += 1
+        except Exception as ex:
+            log("video search fail", type(ex).__name__)
+        return votes
+
+    fc = POOL.submit(chan_search)
+    fv = POOL.submit(video_votes)
+    cands, votes = fc.result(), fv.result()
+    wants_side = bool(_L_SIDE_CHANNEL.search(name))
+    best, best_s = None, 0.0
+    for cid, title, i in cands:
+        s = 1.0 - 0.05 * i + 0.3 * min(votes.get(cid, [0])[0], 3) / 3.0
+        if _L_SIDE_CHANNEL.search(title) and not wants_side:
+            s -= 0.4
+        if s > best_s:
+            best, best_s = (cid, title), s
+    if best is None and votes:  # channel search failed: most frequent channel among video results
+        cid, (n, title) = max(votes.items(), key=lambda kv: kv[1][0])
+        best = (cid, title)
+    return best
+
+
+def channel_latest(cid, n=10, streams=False):
+    """Newest uploads from the channel's /videos tab (no Shorts) or /streams tab, newest first, Russian titles.
+    Returns (channel_title, cards). View counts from channel tabs are left out."""
+    tab = "streams" if streams else "videos"
+    try:
+        info = _yt_extract(_yt_tab(), "https://www.youtube.com/channel/%s/%s" % (cid, tab))
+        entries = list(info.get("entries") or [])
+    except Exception as ex:
+        log("channel tab fail", tab, type(ex).__name__)
+        info, entries = {}, []
+    ch_title = info.get("channel") or ""
+    if not ch_title:
+        ch_title = re.sub(r"\s+-\s+(Videos|Видео|Live|Прямые трансляции)$", "", info.get("title") or "")
+    cards = []
+    for e in entries:
+        vid = e.get("id")
+        if not vid or not re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
+            continue
+        dur = e.get("duration")
+        if not streams and dur and int(dur) <= 60:
+            continue  # belt and braces against Shorts
+        if e.get("live_status") == "is_upcoming":
+            continue
+        bits = [ch_title]
+        if dur:
+            dur = int(dur)
+            bits.append("%d:%02d:%02d" % (dur // 3600, dur % 3600 // 60, dur % 60) if dur >= 3600
+                        else "%d:%02d" % (dur // 60, dur % 60))
+        cards.append({"type": "youtube", "title": e.get("title") or vid, "subtitle": " · ".join(b for b in bits if b) or None,
+                      "imageUrl": "https://i.ytimg.com/vi/%s/hqdefault.jpg" % vid,
+                      "openUrl": "https://www.youtube.com/watch?v=" + vid, "videoId": vid})
+        if len(cards) >= n:
+            break
+    return ch_title, cards
+
+
+def latest_answer(name, max_cards, text=""):
+    """(reply, cards) with the channel's newest uploads first, or None to fall back to the normal YouTube search."""
+    try:
+        ch = find_channel(name)
+        if not ch:
+            return None
+        streams = bool(re.search(r"стрим|эфир|трансляц", text, re.I))
+        title, cards = channel_latest(ch[0], max_cards, streams)
+        if not cards and streams:
+            streams = False
+            title, cards = channel_latest(ch[0], max_cards, False)
+    except Exception as ex:
+        log("latest route fail", name, type(ex).__name__)
+        return None
+    if not cards:
+        return None
+    title = title or ch[1]
+    log("latest route", name, "->", ch[0], title, cards[0]["videoId"])
+    what = "Последняя трансляция" if streams else "Последнее видео"
+    return "%s на канале «%s»: «%s»." % (what, title, cards[0]["title"]), cards
 
 def human_views(v):
     if v >= 1_000_000:
@@ -1147,17 +1413,761 @@ def describe_collection(p, n):
     return "Лучшее из %s%s%s — %d по рейтингу TMDB." % (what, when, q, n) if n else "Не нашёл подходящих %s%s." % (what, when)
 
 
-AGENT_PROMPT = """Ты планировщик голосового ассистента ТВ-приставки. Сегодня {today}. Пользователь сказал: «{text}».
+# ---------------------------------------------------------------- persistent cursor-agent ACP worker (VOI-19)
+import atexit, queue, signal
+
+ACP_CWD = "/root/vb-agent"
+ACP_START_TIMEOUT = 60  # cold start (spawn + initialize + first session/new) budget
+
+
+class AcpError(Exception):
+    pass
+
+
+class AcpTimeout(AcpError):
+    pass
+
+
+def _acp_preexec():
+    # die together with bridge.py even if it is killed hard; own session so the whole group can be killed
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+class _AcpSpawner:
+    """Spawns ACP processes from one thread that lives as long as bridge.py, so PR_SET_PDEATHSIG
+    (which fires when the *thread* that forked the child exits) only triggers when bridge.py itself dies."""
+
+    def __init__(self):
+        self.req = queue.Queue()
+        self.thread = None
+        self.tlock = threading.Lock()
+
+    def _loop(self):
+        while True:
+            cmd, reply = self.req.get()
+            try:
+                reply.put(subprocess.Popen(cmd, cwd=ACP_CWD, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, text=True, bufsize=1, preexec_fn=_acp_preexec))
+            except Exception as e:
+                reply.put(e)
+
+    def popen(self, cmd):
+        with self.tlock:
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(target=self._loop, name="acp-spawner", daemon=True)
+                self.thread.start()
+        reply = queue.Queue()
+        self.req.put((cmd, reply))
+        r = reply.get(timeout=30)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+_ACP_SPAWNER = _AcpSpawner()
+
+
+def _acp_popen(cmd):
+    return _ACP_SPAWNER.popen(cmd)
+
+
+def _acp_config_values(result):
+    out = {}
+    for o in (result or {}).get("configOptions") or []:
+        if isinstance(o, dict) and o.get("id"):
+            out[o["id"]] = o.get("currentValue")
+    return out
+
+
+def _acp_model_id(result):
+    result = result or {}
+    cfg = _acp_config_values(result)
+    models = result.get("models")
+    mid = models.get("currentModelId") if isinstance(models, dict) else None
+    mid = mid or cfg.get("model")
+    if not mid:
+        return None
+    params = ["%s=%s" % (k, v) for k, v in cfg.items() if k not in ("model", "mode")]
+    if params and "[" not in str(mid):
+        return "%s[%s]" % (mid, ",".join(params))
+    return mid
+
+
+class AcpWorker:
+    """One long-lived 'cursor-agent --model <model> acp' process speaking line-delimited JSON-RPC 2.0.
+    Every ask() uses a fresh session (no context leaks between voice commands); the next session is
+    pre-created in the background right after each answer, so session/new costs ~0 s."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.proc = None
+        self.q = None
+        self.model = None
+        self.initialized = False
+        self.ready_session_id = None
+        self.current_model_id = None
+        self.next_id = 0
+        self.closed = False
+        self.bg_running = False
+        self.failures = 0
+        self.retry_after = 0.0
+        self.model_cfg_failed = None  # (model, params) that ACP rejected; don't retry every session
+
+    # ---- process management
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def _spawn_locked(self, model):
+        os.makedirs(ACP_CWD, exist_ok=True)
+        t0 = time.time()
+        p = _acp_popen(["cursor-agent", "--model", model, "acp"])
+        q = queue.Queue()
+
+        def reader(stdout=p.stdout, q=q):
+            try:
+                for line in stdout:
+                    q.put(line)
+            except Exception:
+                pass
+            q.put(None)
+
+        def ereader(stderr=p.stderr):
+            try:
+                for line in stderr:
+                    line = line.strip()
+                    if line:
+                        log("acp stderr:", line[:300])
+            except Exception:
+                pass
+
+        threading.Thread(target=reader, name="acp-reader", daemon=True).start()
+        threading.Thread(target=ereader, name="acp-stderr", daemon=True).start()
+        self.proc, self.q, self.model = p, q, model
+        self.initialized = False
+        self.ready_session_id = None
+        self.next_id = 0
+        log("acp spawned pid=%d model=%s" % (p.pid, model))
+        return t0
+
+    def kill(self, reason=""):
+        p = self.proc
+        self.proc = None
+        self.q = None
+        self.initialized = False
+        self.ready_session_id = None
+        if p is None:
+            return
+        try:
+            p.stdin.close()
+        except Exception:
+            pass
+        try:
+            pgid = os.getpgid(p.pid)
+        except Exception:
+            pgid = None
+        for sig, wait_s in ((signal.SIGTERM, 3), (signal.SIGKILL, 3)):
+            if p.poll() is not None and not self._group_alive(pgid):
+                break
+            try:
+                if pgid and pgid != os.getpgid(0):
+                    os.killpg(pgid, sig)
+                else:
+                    p.send_signal(sig)
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=wait_s)
+            except Exception:
+                pass
+        try:
+            p.wait(timeout=1)
+        except Exception:
+            pass
+        for s in (p.stdout, p.stderr):
+            try:
+                s.close()
+            except Exception:
+                pass
+        log("acp stopped pid=%d rc=%s %s" % (p.pid, p.returncode, reason))
+
+    @staticmethod
+    def _group_alive(pgid):
+        if not pgid:
+            return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except Exception:
+            return False
+
+    # ---- JSON-RPC
+    def _write(self, msg):
+        if self.proc is None or self.proc.stdin is None:
+            raise AcpError("acp not running")
+        try:
+            self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as e:
+            raise AcpError("acp write failed: %s" % type(e).__name__)
+
+    def _handle_server_request(self, m):
+        meth = m.get("method")
+        if meth == "session/request_permission":
+            opts = (m.get("params") or {}).get("options") or []
+            pick = next((o for o in opts if "reject" in str(o.get("kind", ""))), None)
+            outcome = {"outcome": "selected", "optionId": pick["optionId"]} if pick else {"outcome": "cancelled"}
+            log("acp rejected permission request")
+            self._write({"jsonrpc": "2.0", "id": m["id"], "result": {"outcome": outcome}})
+        else:
+            log("acp unsupported server request", meth)
+            self._write({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "not supported"}})
+
+    def _rpc_locked(self, method, params, deadline, sid=None):
+        """Send a request and wait for its response until deadline. Returns (result, collected_text)."""
+        self.next_id += 1
+        rid = self.next_id
+        self._write({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        text = []
+        q = self.q
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise AcpTimeout("%s timed out" % method)
+            try:
+                line = q.get(timeout=remaining)
+            except queue.Empty:
+                raise AcpTimeout("%s timed out" % method)
+            if line is None:
+                raise AcpError("acp exited during %s" % method)
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(m, dict):
+                continue
+            if "method" in m and "id" in m:
+                self._handle_server_request(m)
+                continue
+            if m.get("method") == "session/update":
+                prm = m.get("params") or {}
+                if sid is not None and prm.get("sessionId") not in (None, sid):
+                    continue
+                u = prm.get("update") or {}
+                if u.get("sessionUpdate") == "agent_message_chunk":
+                    content = u.get("content") or {}
+                    if isinstance(content, dict) and content.get("type", "text") == "text":
+                        text.append(content.get("text") or "")
+                continue
+            if "method" in m:
+                continue  # other notifications
+            if m.get("id") == rid:
+                if "error" in m:
+                    raise AcpError("%s error: %s" % (method, json.dumps(m["error"], ensure_ascii=False)[:200]))
+                return m.get("result"), "".join(text)
+            # stale response to an earlier request: ignore
+
+    def _new_session_locked(self, deadline):
+        res, _ = self._rpc_locked("session/new", {"cwd": ACP_CWD, "mcpServers": []}, deadline)
+        sid = (res or {}).get("sessionId")
+        if not sid:
+            raise AcpError("session/new returned no sessionId")
+        res = self._apply_model_locked(sid, res, deadline)
+        mid = _acp_model_id(res)
+        if mid:
+            self.current_model_id = mid
+        return sid
+
+    def _apply_model_locked(self, sid, res, deadline):
+        """VOI-22: set the configured model and its parameters (reasoning/effort/thinking/fast) on a new session.
+        Returns the latest session/config result. Never raises: on failure the session keeps its model."""
+        c = conf()
+        want = c.get("acp_model")
+        params = c.get("acp_model_params") or {}
+        if not want or not isinstance(params, dict):
+            return res
+        sig = (want, json.dumps(params, sort_keys=True))
+        if self.model_cfg_failed == sig:
+            return res
+        try:
+            cur = _acp_config_values(res)
+            if cur.get("model") != want:
+                r, _ = self._rpc_locked("session/set_config_option",
+                                        {"sessionId": sid, "configId": "model", "value": want}, deadline)
+                res = r or res
+                cur = _acp_config_values(res)
+            for k, v in params.items():
+                v = str(v).lower() if isinstance(v, bool) else str(v)
+                if k in cur and str(cur.get(k)) == v:
+                    continue
+                r, _ = self._rpc_locked("session/set_config_option",
+                                        {"sessionId": sid, "configId": k, "value": v}, deadline)
+                res = r or res
+            cur = _acp_config_values(res)
+            bad = {k: cur.get(k) for k, v in params.items()
+                   if k in cur and str(cur.get(k)) != (str(v).lower() if isinstance(v, bool) else str(v))}
+            if cur.get("model") != want or bad:
+                log("acp model config mismatch: want %s %s got %s" % (want, params, cur))
+        except AcpTimeout:
+            raise
+        except Exception as e:
+            self.model_cfg_failed = sig
+            log("acp model config failed (%s: %s); keeping session model" % (type(e).__name__, str(e)[:200]))
+        return res
+
+    def _ensure_ready_locked(self, deadline):
+        model = conf()["model"]
+        if self.alive() and self.model != model:
+            self.kill("model changed")
+        if not self.alive():
+            if self.proc is not None:
+                self.kill("dead")
+            t0 = self._spawn_locked(model)
+            start_deadline = min(deadline, t0 + ACP_START_TIMEOUT)
+            self._rpc_locked("initialize", {"protocolVersion": 1,
+                                            "clientCapabilities": {"_meta": {"parameterizedModelPicker": True}},
+                                            "clientInfo": {"name": "voicebot-bridge", "version": "1"}},
+                            start_deadline)
+            self.initialized = True
+            self.ready_session_id = self._new_session_locked(start_deadline)
+            log("acp ready in %.1fs pid=%d currentModelId=%s" % (time.time() - t0, self.proc.pid, self.current_model_id))
+        elif not self.initialized:
+            raise AcpError("acp not initialized")
+
+    # ---- public API
+    def ask(self, prompt, timeout):
+        """Returns the answer text, or None if ACP is unavailable (caller falls back to one-shot).
+        Raises subprocess.TimeoutExpired if the answer did not arrive within timeout."""
+        if self.closed:
+            return None
+        timeout = float(timeout)
+        t_start = time.time()
+        deadline = t_start + timeout
+        if not self.lock.acquire(timeout=timeout):
+            log("acp busy for %.1fs, fallback to one-shot" % timeout)
+            return None
+        try:
+            if self.closed:
+                return None
+            try:
+                self._ensure_ready_locked(deadline)
+                sid = self.ready_session_id
+                self.ready_session_id = None
+                if not sid:
+                    sid = self._new_session_locked(deadline)
+                t0 = time.time()
+                res, text = self._rpc_locked("session/prompt",
+                                             {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
+                                             deadline, sid=sid)
+                out = text.strip()
+                stop = (res or {}).get("stopReason") if isinstance(res, dict) else None
+                log("acp %.1fs model=%s stop=%s out=%s" % (time.time() - t0, self.current_model_id, stop,
+                                                         out[:300].replace("\n", " ")))
+                if not out:
+                    raise AcpError("empty answer (stop=%s)" % stop)
+                self.failures = 0
+                self._schedule_bg_locked(prewarm=True)
+                return out
+            except AcpTimeout as e:
+                log("acp timeout after %.1fs: %s; fallback" % (time.time() - t_start, e))
+                self.kill("timeout")
+                self._schedule_bg_locked(prewarm=False)
+                raise subprocess.TimeoutExpired("cursor-agent acp", timeout)
+            except Exception as e:
+                self.failures += 1
+                log("acp failed (%s: %s), fallback to one-shot" % (type(e).__name__, str(e)[:200]))
+                self.kill("error")
+                self._schedule_bg_locked(prewarm=False)
+                return None
+        finally:
+            self.lock.release()
+
+    def _schedule_bg_locked(self, prewarm):
+        if self.closed or self.bg_running:
+            return
+        self.bg_running = True
+        threading.Thread(target=self._background, args=(prewarm,), name="acp-bg", daemon=True).start()
+
+    def _background(self, prewarm):
+        retry = False
+        try:
+            if not prewarm and self.failures > 1:
+                time.sleep(min(60, 2 ** min(self.failures, 6)))  # back off after repeated failures
+            with self.lock:
+                if self.closed:
+                    return
+                try:
+                    self._ensure_ready_locked(time.time() + ACP_START_TIMEOUT)
+                    if not self.ready_session_id:
+                        t0 = time.time()
+                        self.ready_session_id = self._new_session_locked(t0 + ACP_START_TIMEOUT)
+                        log("acp prewarmed next session in %.1fs" % (time.time() - t0))
+                    self.failures = 0
+                except Exception as e:
+                    self.failures += 1
+                    log("acp background %s failed: %s: %s" % ("prewarm" if prewarm else "respawn",
+                                                            type(e).__name__, str(e)[:200]))
+                    self.kill("background failure")
+                    retry = not prewarm and self.failures <= 8
+        finally:
+            with self.lock:
+                if retry and not self.closed:
+                    threading.Thread(target=self._background, args=(False,), name="acp-bg", daemon=True).start()
+                else:
+                    self.bg_running = False
+
+    def start_background(self):
+        with self.lock:
+            self._schedule_bg_locked(prewarm=True)
+
+    def shutdown(self):
+        self.closed = True
+        got = self.lock.acquire(timeout=2)
+        try:
+            self.kill("shutdown")
+        finally:
+            if got:
+                self.lock.release()
+
+
+ACP = AcpWorker()
+
+
+def _acp_on_signal(signum, frame):
+    try:
+        ACP.shutdown()
+    finally:
+        os._exit(0)
+
+
+def acp_agent(prompt, timeout):
+    """Ask the persistent ACP worker; fall back to the classic one-shot cursor-agent run if it is unavailable.
+    Returns stripped stdout-equivalent text."""
+    c = conf()
+    if c.get("use_acp", True):
+        out = ACP.ask(prompt, timeout)
+        if out is not None:
+            return out
+        if ACP.closed:
+            raise RuntimeError("bridge is shutting down")
+    os.makedirs(ACP_CWD, exist_ok=True)
+    t0 = time.time()
+    p = subprocess.run(["cursor-agent", "-p", prompt, "--model", c["model"], "--output-format", "text", "--trust"],
+                       cwd=ACP_CWD, capture_output=True, text=True, timeout=timeout)
+    out = p.stdout.strip()
+    log("agent %.1fs rc=%s out=%s" % (time.time() - t0, p.returncode, out[:300].replace("\n", " ")))
+    return out
+
+
+
+
+# ---------------------------------------------------------------- VOI-26: unified watch history across all TV apps
+_APPS_HIST_CACHE = {"ts": 0.0, "data": None}
+_APPS_HIST_TTL = 12.0
+_TMDB_TITLE_CACHE = {}  # (media_type, tmdb_id) -> (title, year)
+
+_HISTORY_RESUME_RE = re.compile(
+    r"(?:"
+    r"\b(?:продолж(?:и|ить|ай|им|ать)|досмотр(?:и|еть|им)|вернись\s+к)\b.*"
+    r"\b(?:фильм\w*|кино\w*|сериал\w*|мульт\w*|ролик\w*|видео|ютуб\w*|ютьюб\w*|youtube|смарттьюб\w*|smarttube|зон\w*|zona|резк\w*|hdrezka|нам\w*|num|син\w*|seena|ламп\w*|lampa|последн\w*)\b"
+    r"|\b(?:продолж(?:и|ить|ай)|досмотр(?:и|еть))\s+(?!смотреть$)(?!просмотр$)[а-яёa-z0-9]{3,}"
+    r"|\b(?:истори\w*\s+просмотр\w*|что\s+(?:я|мы)\s+(?:недавно\s+)?смотрел\w*|какой\s+последн\w*\s+(?:фильм|сериал|ролик|видео|кино)|какое\s+последн\w*\s+(?:видео|кино)|что\s+(?:я|мы)\s+не\s+досмотрел\w*|недосмотрен\w*)"
+    r")",
+    re.I,
+)
+
+
+def is_history_or_resume_query(text):
+    t = _dnorm(text)
+    if not t:
+        return False
+    return bool(_HISTORY_RESUME_RE.search(t))
+
+
+def _fmt_pos(ms):
+    try:
+        ms = int(ms)
+    except (TypeError, ValueError):
+        return ""
+    if ms <= 0:
+        return ""
+    s = ms // 1000
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return ("%d:%02d:%02d" % (h, m, sec)) if h else ("%d:%02d" % (m, sec))
+
+
+def _tmdb_title_cached(media_type, tmdb_id):
+    key = (media_type, int(tmdb_id))
+    if key in _TMDB_TITLE_CACHE:
+        return _TMDB_TITLE_CACHE[key]
+    try:
+        mt = "tv" if media_type == "tv" else "movie"
+        d = tmdb_get("/%s/%d" % (mt, int(tmdb_id)), {"language": "ru-RU"})
+        if isinstance(d, dict):
+            title = (d.get("title") or d.get("name") or d.get("original_title") or d.get("original_name") or "").strip()
+            rd = str(d.get("release_date") or d.get("first_air_date") or "")
+            yr = rd[:4] if len(rd) >= 4 else ""
+            if title:
+                _TMDB_TITLE_CACHE[key] = (title, yr)
+                return title, yr
+    except Exception:
+        pass
+    _TMDB_TITLE_CACHE[key] = ("", "")
+    return "", ""
+
+
+def get_apps_history(force=False):
+    now = time.time()
+    if not force and _APPS_HIST_CACHE["data"] is not None and (now - _APPS_HIST_CACHE["ts"]) < _APPS_HIST_TTL:
+        return _APPS_HIST_CACHE["data"]
+    url = conf()["search_url"].rstrip("/") + "/history/apps"
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=3.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception as e:
+        log("history/apps fail", type(e).__name__)
+        return _APPS_HIST_CACHE["data"] or {"ok": False, "active_smarttube_account": None, "youtube": [], "films": []}
+    if not isinstance(data, dict):
+        return {"ok": False, "active_smarttube_account": None, "youtube": [], "films": []}
+    # Resolve missing titles for NUM / Seena items via cached TMDB lookup (bounded time/count)
+    lookups = 0
+    t_start = time.time()
+    for f in data.get("films") or []:
+        if not isinstance(f, dict):
+            continue
+        if not (f.get("title") or "").strip() and f.get("tmdb_id") and lookups < 8 and (time.time() - t_start) < 2.0:
+            mt = f.get("media_type") or "movie"
+            t_ru, yr = _tmdb_title_cached(mt, f["tmdb_id"])
+            lookups += 1
+            if t_ru:
+                f["title"] = t_ru + (" (%s)" % yr if yr and yr not in t_ru else "")
+                if yr and not f.get("year"):
+                    f["year"] = yr
+    _APPS_HIST_CACHE["ts"] = now
+    _APPS_HIST_CACHE["data"] = data
+    return data
+
+
+def _zona_intent_url(zona_id):
+    return (
+        "intent://mobi.zona/movie/%s#Intent;scheme=https;action=android.intent.action.VIEW;"
+        "package=mobi.zona;component=mobi.zona/ru.zona.app.android.MainActivity;end" % zona_id
+    )
+
+
+def _history_index(hist):
+    """Build deterministic id->item map (yt0.., f0..) and compact prompt text for run_agent."""
+    idx = {}
+    yt_lines = []
+    for i, it in enumerate((hist.get("youtube") or [])[:12]):
+        if not isinstance(it, dict) or not it.get("title"):
+            continue
+        k = "yt%d" % i
+        idx[k] = it
+        pos = _fmt_pos(it.get("position_ms"))
+        pct = it.get("percent")
+        meta = []
+        if pos:
+            meta.append(pos)
+        if isinstance(pct, (int, float)) and pct >= 0:
+            meta.append("%d%%" % int(round(pct)))
+        yt_lines.append("%s: %s%s" % (k, it["title"], (" (%s)" % ", ".join(meta)) if meta else ""))
+
+    film_lines = []
+    seen_titles = set()
+    f_num = 0
+    for it in (hist.get("films") or []):
+        if not isinstance(it, dict):
+            continue
+        title = (it.get("title") or "").strip()
+        if not title or title.startswith("HDRezka #"):
+            continue
+        nt = norm(title)
+        app = it.get("app") or ""
+        if (nt, app) in seen_titles:
+            continue
+        seen_titles.add((nt, app))
+        k = "f%d" % f_num
+        f_num += 1
+        idx[k] = it
+        pos = _fmt_pos(it.get("position_ms"))
+        ep = it.get("episode") or ""
+        meta = [x for x in (app, ep, pos) if x]
+        film_lines.append("%s: %s [%s]" % (k, title, " · ".join(meta)))
+        if f_num >= 16:
+            break
+
+    acct = hist.get("active_smarttube_account") or "неизвестен"
+    parts = [" watch_history (активный аккаунт SmartTube: %s):" % acct]
+    parts.append(" films(новые сверху): " + ("; ".join(film_lines) if film_lines else "пусто") + ".")
+    parts.append(" youtube(новые сверху): " + ("; ".join(yt_lines) if yt_lines else "пусто") + ".")
+    return idx, "".join(parts)
+
+
+def _history_item_to_card(it, num_by_title=None):
+    kind = it.get("kind")
+    if kind == "youtube":
+        vid = str(it.get("video_id") or "").strip()
+        if not vid:
+            return None
+        pos = _fmt_pos(it.get("position_ms"))
+        return {
+            "type": "youtube",
+            "title": it.get("title") or vid,
+            "subtitle": "SmartTube" + (" · " + pos if pos else ""),
+            "imageUrl": "https://i.ytimg.com/vi/%s/hqdefault.jpg" % vid,
+            "openUrl": "https://www.youtube.com/watch?v=" + vid,
+            "videoId": vid,
+            "sourcePackage": "org.smarttube.stable",
+        }
+    pkg = it.get("package") or ""
+    app = it.get("app") or ""
+    title = (it.get("title") or "").strip()
+    if not title:
+        return None
+    pos = _fmt_pos(it.get("position_ms"))
+    ep = it.get("episode") or ""
+    sub = " · ".join(x for x in (app, ep, pos) if x)
+    open_url = it.get("open_url")
+    img = None
+    if pkg == "mobi.zona":
+        zid = str(it.get("id") or "").strip()
+        if not zid and open_url and "/movie/" in open_url:
+            zid = open_url.rstrip("/").rsplit("/", 1)[-1]
+        if zid.isdigit():
+            open_url = _zona_intent_url(zid)
+            prefix = zid[:-3] if len(zid) > 3 else "0"
+            img = "https://imgr1.imgzona.video/images/film_240/%s/%s.jpg" % (prefix, zid)
+    if not open_url and num_by_title:
+        m = num_by_title.get(norm(re.sub(r"\s*\(\d{4}\)\s*$", "", title)))
+        if m and m.get("open_url"):
+            open_url = m["open_url"]
+    card = {
+        "type": "film",
+        "title": title,
+        "subtitle": sub,
+        "openUrl": open_url or "",
+        "sourcePackage": pkg or None,
+    }
+    if img:
+        card["imageUrl"] = img
+    return card
+
+
+def build_resume_answer(plan, hist, idx, max_cards):
+    media = str(plan.get("media") or "all").strip().lower()
+    if media in ("movie", "movies", "tv", "series", "films", "кино", "фильм", "сериал"):
+        media = "film"
+    elif media in ("yt", "video", "videos", "smarttube", "ютуб", "ролик"):
+        media = "youtube"
+    app_filter = norm(str(plan.get("app") or ""))
+    title_filter = norm(str(plan.get("title") or plan.get("query") or ""))
+    latest_only = bool(plan.get("latest_only"))
+    want_ids = plan.get("ids") if isinstance(plan.get("ids"), list) else []
+
+    # Map NUM/Seena playable urls by normalized title for GTVBox items that lack open_url
+    num_by_title = {}
+    for f in (hist.get("films") or []):
+        if isinstance(f, dict) and f.get("open_url") and f.get("title"):
+            k = norm(re.sub(r"\s*\(\d{4}\)\s*$", "", f["title"]))
+            if k and k not in num_by_title:
+                num_by_title[k] = f
+
+    chosen = []
+    seen_keys = set()
+
+    def _accept(it):
+        if media == "film" and it.get("kind") != "film":
+            return False
+        if media == "youtube" and it.get("kind") != "youtube":
+            return False
+        if app_filter and app_filter not in norm(str(it.get("app") or "")) and app_filter not in norm(str(it.get("package") or "")):
+            return False
+        if title_filter and title_filter not in norm(str(it.get("title") or "")):
+            return False
+        return True
+
+    for raw_id in want_ids:
+        it = idx.get(str(raw_id).strip())
+        if it and _accept(it):
+            ck = (it.get("kind"), it.get("video_id") or it.get("id") or it.get("tmdb_id") or norm(it.get("title") or ""))
+            if ck not in seen_keys:
+                seen_keys.add(ck)
+                chosen.append(it)
+
+    if not chosen:
+        pool = []
+        if media in ("film", "all"):
+            pool += [it for k, it in idx.items() if k.startswith("f")]
+        if media in ("youtube", "all"):
+            pool += [it for k, it in idx.items() if k.startswith("yt")]
+        for it in pool:
+            if _accept(it):
+                ck = (it.get("kind"), it.get("video_id") or it.get("id") or it.get("tmdb_id") or norm(it.get("title") or ""))
+                if ck not in seen_keys:
+                    seen_keys.add(ck)
+                    chosen.append(it)
+
+    if latest_only and chosen:
+        chosen = chosen[:1]
+
+    cards = []
+    for it in chosen:
+        c = _history_item_to_card(it, num_by_title)
+        if c and c.get("openUrl"):
+            cards.append(c)
+        if len(cards) >= max_cards:
+            break
+
+    reply = (plan.get("reply") or "").strip()
+    if not cards:
+        if media == "film":
+            return reply or "Не нашёл фильмов в истории просмотров, которые можно продолжить.", []
+        if media == "youtube":
+            return reply or "В истории активного аккаунта SmartTube нет роликов для продолжения.", []
+        return reply or "В истории просмотров пока нечего продолжать.", []
+    if not reply:
+        if media == "film":
+            reply = "Продолжить фильмы:"
+        elif media == "youtube":
+            reply = "Продолжить на YouTube:"
+        else:
+            reply = "Продолжить просмотр:"
+    return reply, cards
+
+
+AGENT_PROMPT = """Ты маршрутизатор голосового ассистента ТВ-приставки (voiceBot). Сегодня {today}. Пользователь сказал: «{text}».
+Фраза получена через распознавание русской речи (STT) и может содержать фонетические ошибки и опечатки: «а чем» = «о чём», «пра что» = «про что», «кинцо» = «кино», «ив бокс» = «тв бокс», «куджи» = «Kuji», «ютуб/ютьюб» = YouTube и т.п. Пойми настоящее намерение и исправь очевидные ошибки STT в поисковых запросах и названиях.
 Ничего не выполняй и не используй инструменты. Ответь ОДНОЙ строкой строгого JSON без markdown, один из вариантов:
+{{"action":"about_current","question":"<вопрос пользователя о том, что сейчас на экране>"}}  (вопрос про текущий ролик/фильм/сериал: о чём он, стоит ли смотреть, в чём сюжет, кто играет, какой год/рейтинг и т.п.; только если что-то воспроизводится или на паузе)
+{{"action":"control","command":"play|pause|stop|next|previous|vol_up|vol_down|mute|unmute|seek_forward|seek_back|seek_start","seconds":<для перемотки, иначе опусти>,"steps":<для громкости, иначе опусти>}}  (управление плеером/звуком: продолжить, пауза, тише/громче, перемотка, следующая серия и т.п.)
 {{"kind":"youtube","query":"<поисковый запрос для YouTube>","reply":"<коротко по-русски>"}}
 {{"kind":"apps","query":"<точное название фильма/сериала>","reply":"..."}}
 {{"kind":"tmdb_discover","type":"movie|tv","genres":[<id жанров TMDB>],"year":<год или null>,"date_from":"YYYY-MM-DD|null","date_to":"YYYY-MM-DD|null","sort":"vote_average.desc|popularity.desc","quality":true,"reply":"..."}}
 {{"kind":"tmdb_titles","items":[{{"title":"<название>","year":<год>,"type":"movie|tv"}}],"reply":"..."}}  (до 12 реальных тайтлов, для запросов вида «похожие на…», «с актёром…», «экранизации…»)
+{{"action":"resume","media":"film|youtube|all","app":null,"title":null,"latest_only":false,"ids":["f0","f1"],"reply":"<коротко по-русски>"}}  (продолжить/досмотреть фильм, сериал или ролик на YouTube из watch_history; строго фильтруй media: "film" только для фильмов/сериалов из кинозалов, "youtube" только для роликов SmartTube, "all" если не уточнили)
 {{"kind":"answer","reply":"<короткий ответ по-русски>"}}
-Список «что посмотреть» (вишлист) хранится только в приложении, ты не можешь его менять. Никогда не пиши, что добавил, добавляешь, убрал или удалил что-то в списке/вишлисте. Если спрашивают, что в списке, используй context.watchlist из запроса.{ctx}"""
+Если сейчас что-то воспроизводится или стоит на паузе, вопросы и просьбы без явного названия, относящиеся к просмотру («а это вообще стоит смотреть», «в чём тут вообще замес», «пра что кинцо», «давай посмотрим дальше», «можешь чуток убавить звук»), — это about_current или control, а НЕ поиск. Поиск (youtube/apps) выбирай только если пользователь явно хочет найти или включить что-то другое.
+Список «что посмотреть» (вишлист) хранится только в приложении, ты не можешь его менять. Никогда не пиши, что добавил, добавляешь, убрал или удалил что-то в списке/вишлисте. Если спрашивают, что в списке, используй context.watchlist из запроса.{ctx}
+Если в context есть now_playing, это то, что сейчас открыто/играет на экране: вопросы вроде «кто ведущий?», «какого года этот фильм?», «найди похожее на этот фильм» относятся к нему. Если просят похожее на текущее, используй kind tmdb_titles или youtube с названием из now_playing.
+У тебя ЕСТЬ доступ к реальной истории просмотров пользователя на ТВ-приставке в блоке watch_history (активный аккаунт SmartTube + все установленные кинозалы: Zona, Vimu/GTVBox, NUM, Seena, HDRezka, LazyMedia Deluxe, Lampa). НИКОГДА не говори «У меня нет доступа к истории просмотров».
+На вопросы «какой последний фильм/ролик я смотрел», «что я смотрел недавно/вчера» отвечай точно по watch_history (kind: "answer"), строго различая films и youtube.
+На команды «продолжить фильм», «продолжить видео на ютуб», «продолжи ролик», «досмотри <название>» возвращай action: "resume" со строгим media и списком ids из watch_history (например ["f0","f1"] для фильмов или ["yt0","yt1"] для YouTube)."""
 
 
-def run_agent(text, context=None):
+def run_agent(text, context=None, np_=_V21_UNSET):
     c = conf()
     items = (context or {}).get("watchlist") if isinstance(context, dict) else None
     if items is None:
@@ -1165,24 +2175,40 @@ def run_agent(text, context=None):
     else:
         titles = [str(it.get("title")).strip() for it in items if isinstance(it, dict) and it.get("title")]
         ctx_line = " context.watchlist: %s." % ("; ".join(titles) if titles else "пусто")
+    hist = None
+    idx = {}
+    try:
+        hist = get_apps_history()
+        idx, hist_line = _history_index(hist)
+        ctx_line += hist_line
+    except Exception as e:
+        log("history ctx fail", type(e).__name__)
+    try:
+        if np_ is _V21_UNSET:
+            np_ = get_now_playing()
+        ctx_line += now_playing_line(np_)
+        if not np_:
+            ctx_line += " now_playing: ничего не воспроизводится."
+    except Exception as e:
+        log("now playing ctx fail", type(e).__name__)
     prompt = AGENT_PROMPT.format(today=datetime.date.today().isoformat(), text=text.replace("»", "").replace("«", ""),
                                  ctx=ctx_line)
-    os.makedirs("/root/vb-agent", exist_ok=True)
-    t0 = time.time()
-    p = subprocess.run(["cursor-agent", "-p", prompt, "--model", c["model"], "--output-format", "text", "--trust"],
-                       cwd="/root/vb-agent", capture_output=True, text=True, timeout=c["agent_timeout"])
-    out = p.stdout.strip()
-    log("agent %.1fs rc=%s out=%s" % (time.time() - t0, p.returncode, out[:300].replace("\n", " ")))
+    out = acp_agent(prompt, c["agent_timeout"])
     m = re.search(r"\{.*\}", out, re.S)
     if not m:
         raise ValueError("agent returned no JSON")
-    return json.loads(m.group(0))
+    plan = json.loads(m.group(0))
+    if isinstance(plan, dict) and hist is not None:
+        plan["_hist"] = hist
+        plan["_idx"] = idx
+    return plan
 
 
 
 # ---------------------------------------------------------------- descriptive search ("не помню название")
 DESC_TIMEOUT = 30  # seconds for the identification call to cursor-agent
 PROGRESS_TEXT = "Вспоминаю название…"
+REQ_NP = threading.local()  # VOI-21: per-request now-playing snapshot
 CURRENT_JOB = threading.local()  # job id of the request being processed in this thread (for interim progress)
 
 _D_MEDIA = r"(фильм\w*|кино|киношк\w*|сериал\w*|мультик\w*|мультфильм\w*|мульт|аниме|ролик\w*|видео|клип\w*|передач\w*|кинолент\w*)"
@@ -1331,13 +2357,7 @@ def parse_descriptive(out):
 def run_agent_raw(prompt, timeout):
     """Same cursor-agent invocation and model as run_agent(), with a caller-chosen timeout."""
     c = conf()
-    os.makedirs("/root/vb-agent", exist_ok=True)
-    t0 = time.time()
-    p = subprocess.run(["cursor-agent", "-p", prompt, "--model", c["model"], "--output-format", "text", "--trust"],
-                       cwd="/root/vb-agent", capture_output=True, text=True, timeout=timeout)
-    out = p.stdout.strip()
-    log("agent %.1fs rc=%s out=%s" % (time.time() - t0, p.returncode, out[:300].replace("\n", " ")))
-    return out
+    return acp_agent(prompt, timeout)
 
 
 def identify_descriptive(text):
@@ -1500,23 +2520,1305 @@ def descriptive_search(text, max_cards):
     return reply, cards
 
 
+
+# ---------------------------------------------------------------- now playing ("о чём этот ролик?")  VOI-20
+# VbSearch knows the active media session (GET /control?action=status). Questions about the video on screen are
+# answered from real facts: YouTube description/chapters/subtitles via yt-dlp, films/series via TMDB (+credits).
+import html as _html
+
+NP_TIMEOUT = 1.5
+NP_NOTHING = "Сейчас ничего не воспроизводится — включите ролик или фильм, и я расскажу, о чём он."
+NP_PROGRESS = "Смотрю информацию о «%s»…"
+NP_YT_PKGS = ("youtube", "smarttube", "liskovsoft", "vanced", "newpipe", "freetube")
+NP_SUB_TIMEOUT = 4
+NP_SUB_CAP = 3200
+NP_DESC_CAP = 1500
+NP_AGENT_TIMEOUT = 30
+
+
+def _np_mmss(ms):
+    try:
+        ms = int(ms)
+    except (TypeError, ValueError):
+        return "?"
+    if ms < 0:
+        return "?"
+    s = ms // 1000
+    if s >= 3600:
+        return "%d:%02d:%02d" % (s // 3600, s % 3600 // 60, s % 60)
+    return "%d:%02d" % (s // 60, s % 60)
+
+
+def get_now_playing(timeout=NP_TIMEOUT):
+    """Active media on screen: {state, package, title, artist, position_ms, duration_ms}, or None. Never raises."""
+    try:
+        d = http_json(conf()["search_url"] + "/control?action=status", timeout=timeout)
+    except Exception as e:
+        log("now playing status fail", type(e).__name__)
+        return None
+    if not isinstance(d, dict):
+        return None
+    state = str(d.get("state") or "none").lower()
+    title = str(d.get("title") or "").strip()
+    vid = str(d.get("video_id") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+        vid = ""
+    package = str(d.get("package") or "").strip()
+    if state in ("playing", "paused") and package and not (title or vid):
+        # VOI-24: a player is active but did not report its title; keep that fact for about_current_media
+        return {"state": state, "package": package, "title": "", "video_id": "", "artist": "",
+                "position_ms": d.get("position_ms", -1), "duration_ms": d.get("duration_ms", -1),
+                "untitled": True}
+    if state in ("none", "") or not (title or vid):
+        return None
+    artist = str(d.get("artist") or d.get("author") or d.get("channel") or "").strip()
+    if not re.search(r"[^\W\d_]", artist):
+        artist = ""  # numeric junk (e.g. SmartTube history field "0")
+    return {"state": state, "package": str(d.get("package") or ""), "title": title, "video_id": vid,
+            "artist": artist, "position_ms": d.get("position_ms", -1),
+            "duration_ms": d.get("duration_ms", -1)}
+
+
+_NP_BOGUS = re.compile(r"^(?:ok|okay|null|none|unknown|video|untitled|без названия|playing|media)$", re.I)
+
+
+def np_bogus_title(title):
+    """Placeholder/bogus media-session titles such as SmartTube's «OK», or 1–2 char generic tokens."""
+    t = (title or "").strip()
+    if not t:
+        return True
+    if _NP_BOGUS.match(t):
+        return True
+    return len(re.sub(r"\W+", "", t)) <= 2
+
+
+def now_playing_line(np_):
+    if not np_:
+        return ""
+    if np_untitled_active(np_):
+        return " now_playing: в приложении %s что-то %s, но название неизвестно." % (
+            np_app_label(np_.get("package")), "на паузе" if np_.get("state") == "paused" else "воспроизводится")
+    bits = []
+    if np_.get("artist"):
+        bits.append("канал/автор: \"%s\"" % np_["artist"])
+    if np_.get("package"):
+        bits.append("приложение: %s" % np_["package"])
+    bits.append("позиция: %s/%s" % (_np_mmss(np_.get("position_ms")), _np_mmss(np_.get("duration_ms"))))
+    if np_.get("state") == "paused":
+        bits.append("на паузе")
+    return " now_playing: \"%s\" (%s)." % (np_["title"].replace('"', "'"), ", ".join(bits))
+
+
+_NP_MEDIA = (r"(?:ролик\w*|видео|выпуск\w*|подкаст\w*|фильм\w*|кино|киношк\w*|сериал\w*|мультик\w*|мультфильм\w*|"
+             r"мульт|аниме|сери[яию]|серии|эпизод\w*|канал\w*|клип\w*|передач\w*|стрим\w*|шоу|интервью)")
+_NP_DEM = r"(?:этот|эта|это|эту|этого|этой|этом|данн\w*|текущ\w*)"
+_NP_PRE = r"^(?:(?:а|ну|и|слушай|так|пожалуйста|бот|эй)\s+)*"
+_NP_ABOUT_RE = re.compile(
+    _NP_PRE + r"(?:(?:кратко|вкратце|коротко|в двух словах)\s+)?(?:(?:о|а)\s+чем|про что)\s+(?:\S+\s+){0,2}?" + _NP_DEM +
+    r"(?:\s+" + _NP_MEDIA + r")?\b")
+_NP_ABOUT2_RE = re.compile(r"\b" + _NP_DEM + r"\s+" + _NP_MEDIA + r"\s+(?:(?:о|а)\s+чем|про что)\b")
+_NP_WHATIS_RE = re.compile(_NP_PRE + r"что (?:это|же это) за\s+" + _NP_MEDIA + r"\b")
+_NP_WHO_RE = re.compile(
+    r"\bкто\s+(?:тут|здесь)\s+(?:игра\w*|снима\w*|ведущ\w*|гост\w*|режиссер\w*|"
+    r"актер\w*|актрис\w*|говор\w*|поет|выступа\w*|участ\w*|автор\w*)\b"
+    r"|\bкто\s+(?:играет|играют|снимается|снимаются|режиссер|ведущий|ведущая)\s+(?:тут|здесь)\b")
+_NP_RETELL_RE = re.compile(
+    r"\b(?:перескажи|пересказ\w*|кратк\w* пересказ|вкратце|кратко|коротко)\b.{0,30}?\b" + _NP_DEM + r"\s+" + _NP_MEDIA + r"\b")
+_NP_TELL_RE = re.compile(
+    r"\b(?:расскажи|расскажите|опиши|опишите|поведай)\b\s+(?:\S+\s+){0,1}?(?:про|о|об)\s+" + _NP_DEM + r"\s+" + _NP_MEDIA + r"\b")
+_NP_NOW_RE = re.compile(
+    r"\bчто (?:сейчас |тут |здесь )?(?:играет|идет|показывают|крутят|воспроизводится)\b"
+    r"|\bчто (?:я |мы )?(?:сейчас )?смотр(?:ю|им)\b")
+_NP_SEARCH_RE = re.compile(
+    r"^(?:пожалуйста\s+)?(?:найди|найти|поищи|поискать|подбери|включи|включить|открой|запусти|поставь|"
+    r"покажи|показать|составь|собери)\b")
+
+
+def is_about_current(text):
+    """True for questions about the video/film currently on screen («о чём этот ролик посмотри»,
+    «что это за фильм», «кто здесь играет», «перескажи этот выпуск», «что сейчас играет»).
+    Search commands («найди на ютубе ролик о чём говорят мужчины») and descriptive searches are False."""
+    t = _dnorm(text)
+    if not t:
+        return False
+    if _NP_SEARCH_RE.search(t):
+        return False
+    if re.search(r"\bпохож\w*\b|\bнайди\b|\bпоищи\b", t):
+        return False
+    if _NP_ABOUT_RE.search(t) or _NP_ABOUT2_RE.search(t) or _NP_WHATIS_RE.search(t) or _NP_WHO_RE.search(t):
+        return True
+    if _NP_RETELL_RE.search(t) or _NP_TELL_RE.search(t):
+        return True
+    if _NP_NOW_RE.search(t) and len(t.split()) <= 6:
+        # «что сейчас играет» only; «что идёт в кинотеатрах» / «что посмотреть» are not about the screen
+        if re.search(r"\bкинотеатр|\bзавтра\b|\bпосмотреть\b", t):
+            return False
+        if re.search(r"\bсмотрю\b|\bсмотрим\b", t) or re.search(r"\b(?:сейчас|тут|здесь)\b", t):
+            return True
+    return False
+
+
+_NP_M = (r"(?:ролик\w*|видео|выпуск\w*|подкаст\w*|фильм\w*|кино|сериал\w*|мультик\w*|мультфильм\w*|сери[яию]|"
+         r"эпизод\w*|передач\w*|клип\w*)")
+_NP_LOOSE_RE = re.compile(
+    r"^(?:(?:а|ну|и|слушай|так|пожалуйста)\s+)*"
+    r"(?:(?:расскажи|расскажите|скажи|объясни|поясни)(?:\s+мне)?\s+)?"
+    r"(?:"
+    r"(?:про\s+что|(?:о|а)\s+чем|обо\s+что)\s+(?:же\s+)?" + _NP_M +
+    r"|про\s+" + _NP_M +
+    r"|что\s+за\s+" + _NP_M +
+    r"|(?:(?:о|а)\s+чем|про\s+что)\s+(?:тут|здесь|сейчас|идет\s+речь)"
+    r")"
+    r"(?:\s+(?:пожалуйста|плиз|посмотри|скажи|расскажи|мне|кратко|коротко|вкратце|идет|сейчас))*"
+    r"$")
+
+
+def is_about_current_loose(text):
+    """Questions about the current video that omit «этот»: «Расскажи про что ролик», «про что ролик»,
+    «о чём фильм», «расскажи про ролик», «что за ролик». Only meaningful while something is on screen;
+    «ролик про собак» and search commands are False."""
+    t = _dnorm(text)
+    if not t or _NP_SEARCH_RE.search(t) or re.search(r"\bпохож\w*\b|\bнайди\b|\bпоищи\b", t):
+        return False
+    return bool(_NP_LOOSE_RE.match(t))
+
+
+_NP_FOLLOW_RE = re.compile(
+    r"^(?:(?:а|ну|и|слушай|так)\s+)?(?:"
+    r"кто\s+(?:тут\s+|здесь\s+|там\s+)?(?:режиссер\w*|ведущ\w*|автор\w*|гост\w*|в главных ролях|играет главную роль|"
+    r"исполняет главную роль|актер\w*|актрис\w*|создател\w*|продюсер\w*|поет|исполнител\w*)"
+    r"|кто\s+(?:режиссер\w*|ведущ\w*|автор\w*)\s+(?:этого|этой|у этого|у этой)\b.*"
+    r"|(?:какого|в каком)\s+год\w*\s+(?:вышел|вышла|вышло|снят|сняли|был|была|этот|эта|это)?\s*.*"
+    r"|какой\s+(?:рейтинг|год)\b.*"
+    r"|сколько\s+(?:сезонов|серий|длится|идет)\b.*"
+    r"|(?:какой|что за)\s+(?:жанр|канал)\b.*"
+    r")$")
+_NP_FOLLOW_REF = re.compile(r"\b(?:этот|эта|это|этого|этой|этом|тут|здесь|сейчас)\b")
+_NP_FOLLOW_OTHER = re.compile(r"\bкто\s+(?:такой|такая|такие)\b|\bпрезидент|\bпогод")
+
+
+def is_current_followup(text):
+    """Short follow-up questions that only make sense about what is on screen («кто ведущий?», «кто режиссёр»,
+    «какого года этот фильм?», «какой рейтинг у этого фильма»). Routed to about_current_media only while
+    something is actually playing/paused, so with nothing on screen the old routing is unchanged."""
+    t = _dnorm(text)
+    if not t or len(t.split()) > 7 or _NP_FOLLOW_OTHER.search(t):
+        return False
+    if not _NP_FOLLOW_RE.search(t):
+        return False
+    # bare «кто режиссёр» / «кто ведущий» ok; year/rating questions need a reference to the current item
+    if re.search(r"^(?:(?:а|ну|и)\s+)?кто\b", t) and not re.search(r"\b(?:ведущ\w*|режиссер\w*|гост\w*|автор\w*|главн\w*|актер\w*|создател\w*)\b", t):
+        return False
+    if not t.startswith("кто") and not re.search(r"^(?:(?:а|ну|и)\s+)?кто\b", t) and not _NP_FOLLOW_REF.search(t):
+        return False
+    return True
+
+
+def np_is_youtube(np_):
+    pkg = (np_.get("package") or "").lower()
+    return any(k in pkg for k in NP_YT_PKGS)
+
+
+# ---------------- YouTube facts
+def _np_ydl(flat):
+    sys.path.insert(0, "/usr/local/bin/yt-dlp")
+    import yt_dlp
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 8,
+            "writesubtitles": False, "writeautomaticsub": False, "noplaylist": True,
+            "extractor_args": {"youtube": {"lang": ["ru"]}}}
+    if flat:
+        opts["extract_flat"] = "in_playlist"
+    return yt_dlp.YoutubeDL(opts)
+
+
+def _np_tokens(s):
+    return set(w for w in norm(s).split() if len(w) > 1)
+
+
+def np_pick_youtube(entries, title, artist=""):
+    want_t, want_a = _np_tokens(title), _np_tokens(artist)
+    nt = norm(title)
+    best, best_score = None, -1.0
+    for i, e in enumerate(entries or []):
+        if not e or not e.get("id"):
+            continue
+        et = norm(e.get("title") or "")
+        tt = _np_tokens(e.get("title") or "")
+        score = (len(want_t & tt) / len(want_t)) if want_t else 0.0
+        score += 0.5 * difflib.SequenceMatcher(None, nt, et).ratio()
+        if want_a:
+            at = _np_tokens((e.get("channel") or "") + " " + (e.get("uploader") or ""))
+            score += 0.4 * len(want_a & at) / len(want_a)
+        score -= 0.01 * i
+        if score > best_score:
+            best, best_score = e, score
+    return best
+
+
+def np_parse_subs(raw, ext=""):
+    """Plain text from YouTube json3 / vtt / srv1-3 subtitles, timestamps and tags removed,
+    rolling auto-caption duplicate lines collapsed."""
+    raw = raw or ""
+    lines = []
+    s = raw.lstrip()
+    if s.startswith("{") or ext == "json3":
+        try:
+            d = json.loads(s)
+            for ev in d.get("events") or []:
+                lines.append(_html.unescape("".join(seg.get("utf8", "") for seg in (ev.get("segs") or []))))
+        except (ValueError, AttributeError):
+            lines = []
+    elif "<text" in raw or ext in ("srv1", "srv2", "srv3", "ttml"):
+        for m in re.finditer(r"<(?:text|p)\b[^>]*>(.*?)</(?:text|p)>", raw, re.S):
+            lines.append(_html.unescape(re.sub(r"<[^>]+>", "", m.group(1))))
+    else:
+        for ln in raw.splitlines():
+            ln = ln.strip()
+            if not ln or "-->" in ln or ln.startswith(("WEBVTT", "Kind:", "Language:", "NOTE", "STYLE")):
+                continue
+            if re.fullmatch(r"\d+", ln):
+                continue
+            lines.append(_html.unescape(re.sub(r"<[^>]+>", "", ln)))
+    out = []
+    for ln in lines:
+        ln = re.sub(r"\s+", " ", ln).strip()
+        if not ln:
+            continue
+        if out and ln == out[-1]:
+            continue
+        if out and ln.startswith(out[-1]) and len(out[-1]) > 3:
+            out[-1] = ln  # rolling caption grew
+            continue
+        if out and out[-1].startswith(ln) and len(ln) > 3:
+            continue
+        out.append(ln)
+    return " ".join(out)
+
+
+def _np_pick_sub(info):
+    """(url, ext, lang) of the best subtitle track: manual ru, manual en, auto ru, auto en."""
+    c = _np_sub_candidates(info)
+    return c[0] if c else None
+
+
+def _np_sub_candidates(info, limit=6):
+    """Ordered subtitle candidates [(url, ext, lang)]: manual ru, manual en, auto ru (incl. ru-orig), auto en.
+    YouTube lists auto-translated tracks before the original ASR track and sometimes rate-limits (429) one of
+    them, so several URLs are kept and tried in turn."""
+    manual = info.get("subtitles") or {}
+    auto = info.get("automatic_captions") or {}
+
+    def tracks_for(tracks, lang):
+        keys = [k for k in tracks if k == lang]
+        keys += [k for k in tracks if k != lang and (k.startswith(lang + "-") or k.startswith(lang + "_"))]
+        # original ASR track ("ru-orig") last in the list but it is the most reliable: try it right after exact key
+        keys.sort(key=lambda k: (0 if k == lang else (1 if k.endswith("-orig") else 2)))
+        return keys
+
+    out = []
+    for tracks, lang in ((manual, "ru"), (manual, "en"), (auto, "ru"), (auto, "en")):
+        for k in tracks_for(tracks, lang):
+            fmts = tracks.get(k) or []
+            for ext in ("json3", "vtt", "srv1", "srv3"):
+                for f in fmts:
+                    if f.get("ext") == ext and f.get("url") and all(f["url"] != u for u, _, _ in out):
+                        out.append((f["url"], ext, lang))
+            if len(out) >= limit:
+                return out[:limit]
+        if out:
+            return out[:limit]
+    return out[:limit]
+
+
+def np_transcript(info, timeout=NP_SUB_TIMEOUT):
+    raw, ext = None, ""
+    for url, ext_, lang in _np_sub_candidates(info):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 voiceBot-bridge/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read(4_000_000).decode("utf-8", "replace")
+            ext = ext_
+            break
+        except Exception as e:
+            log("now playing subs fail", type(e).__name__, getattr(e, "code", ""), ext_)
+    if raw is None:
+        return ""
+    text = np_parse_subs(raw, ext)
+    if len(text) > NP_SUB_CAP:
+        head = text[: int(NP_SUB_CAP * 0.7)]
+        mid_start = len(text) // 2
+        mid = text[mid_start: mid_start + NP_SUB_CAP - len(head) - 5]
+        text = head + " […] " + mid
+    return text
+
+
+def _np_youtube_facts_fetch(np_):
+    """Facts about the YouTube video on screen. Never raises; returns dict (may be partial)."""
+    t0 = time.time()
+    facts = {"title": np_["title"], "channel": np_.get("artist") or ""}
+    try:
+        vid = np_.get("video_id") or ""
+        if vid:
+            facts["video_id"] = vid  # exact id from the player (SmartTube history): no search needed
+        else:
+            if np_bogus_title(np_.get("title")):
+                log("now playing youtube: bogus title %r and no video id" % np_.get("title"))
+                facts["bogus"] = True
+                return facts
+            q = (np_["title"] + " " + (np_.get("artist") or "")).strip()
+            with _np_ydl(True) as ydl:
+                res = ydl.extract_info("ytsearch3:" + q, download=False)
+            best = np_pick_youtube(res.get("entries") or [], np_["title"], np_.get("artist") or "")
+            if not best:
+                return facts
+            vid = best["id"]
+            facts["video_id"] = vid
+        with _np_ydl(False) as ydl:
+            info = ydl.extract_info("https://www.youtube.com/watch?v=" + vid, download=False)
+        facts["title"] = info.get("title") or np_["title"]
+        facts["channel"] = info.get("channel") or info.get("uploader") or facts["channel"]
+        facts["duration"] = info.get("duration")
+        facts["upload_date"] = info.get("upload_date")
+        facts["description"] = (info.get("description") or "")[:NP_DESC_CAP]
+        facts["chapters"] = [c.get("title") for c in (info.get("chapters") or []) if c.get("title")][:30]
+        facts["tags"] = (info.get("tags") or [])[:15]
+        facts["transcript_excerpt"] = np_transcript(info)
+    except Exception as e:
+        log("now playing youtube fail", type(e).__name__, str(e)[:200])
+    log("now playing youtube facts %.1fs id=%s subs=%d desc=%d" % (
+        time.time() - t0, facts.get("video_id"), len(facts.get("transcript_excerpt") or ""),
+        len(facts.get("description") or "")))
+    return facts
+
+
+# ---------------- film / series facts
+_NP_EXT_RE = re.compile(r"\.(?:mkv|mp4|avi|mov|ts|m2ts|webm|mpg|mpeg|wmv|flv)$", re.I)
+_NP_SE_RE = re.compile(r"\bs\d{1,2}\s*[.\-_ ]?e\d{1,3}\b|\b\d{1,2}x\d{1,3}\b|\b\d{1,2}\s*(?:сезон|season)\b|"
+                       r"\b(?:сезон|season)\s*\d{1,2}\b|\b\d{1,3}\s*(?:серия|эпизод|episode)\b|"
+                       r"\b(?:серия|эпизод|episode)\s*\d{1,3}\b", re.I)
+_NP_NOISE_RE = re.compile(
+    r"\b(?:\d{3,4}p|4k|8k|uhd|hdr10\+?|hdr|dv|dolby(?: vision)?|web[ .\-]?dl|web[ .\-]?rip|web|bd[ .\-]?rip|bdremux|bd|"
+    r"blu[ .\-]?ray|hdtv|hdrip|dvdrip|dvd|remux|hevc|avc|x264|x265|h\.?264|h\.?265|aac|ac3|eac3|dts(?: hd)?|"
+    r"truehd|atmos|10bit|8bit|proper|repack|extended|unrated|imax|lostfilm|hdrezka|amedia|newstudio|"
+    r"dub|mvo|dvo|avo|rus|eng|multi|sub|лицензия|дубляж)\b", re.I)
+
+
+_NP_REL_TAG_RE = re.compile(
+    r"\d{3,4}[pi]\b|\b(?:4k|8k|uhd|hdr10\+?|hdr|sdr|dv|dovi|dolby|web[ .\-]?dl|web[ .\-]?rip|web|bd[ .\-]?rip|bdremux|"
+    r"blu[ .\-]?ray|hdtv|hdrip|dvdrip|remux|hevc|avc|x264|x265|h\.?264|h\.?265|aac|ac3|dts|truehd|atmos|hd|fullhd)\b", re.I)
+
+
+def _np_strip_release_tags(t):
+    """Drop leading tracker/release tags («[КТ] Рокки…», «[HD] …») and a trailing « / WEB-DL 2160p SDR» part."""
+    prev = None
+    while prev != t:
+        prev = t
+        t = re.sub(r"^\s*[\[(][^\[\]()]{1,30}[\])]\s*(?=[^\s\[\]()\-/])", "", t)
+    # trailing " / ..." segments that are release info (quality/source tags, no Cyrillic words), e.g.
+    # «Рокки — это я (2026) / WEB-DL 2160p SDR». «… / Уроки истории / МИНАЕВ» is kept.
+    while True:
+        idx = t.rfind(" / ")
+        if idx < 0:
+            sp = None
+            for sp_ in re.finditer(r"(?<!\s)\s*/\s*|\s+/\s*", t):
+                sp = sp_
+            if not sp:
+                break
+            idx = sp.start()
+            sep_end = sp.end()
+        else:
+            sep_end = idx + 3
+        tail = t[sep_end:]
+        if idx <= 0 or not tail or not _NP_REL_TAG_RE.search(tail):
+            break
+        rest = _NP_REL_TAG_RE.sub(" ", tail)
+        if re.search(r"[^\W\d_]{3,}", rest):
+            break
+        t = t[:idx].strip()
+    return t.strip().rstrip("/").strip()
+
+
+def np_clean_title(title):
+    """Filename/torrent/player title -> (clean title, year or None, is_series)."""
+    t = (title or "").strip()
+    t = _NP_EXT_RE.sub("", t)
+    t = _np_strip_release_tags(t)
+    if "." in t and " " not in t:
+        t = t.replace(".", " ").replace("_", " ")
+    elif "_" in t and " " not in t:
+        t = t.replace("_", " ")
+    is_series = bool(_NP_SE_RE.search(t))
+    t = _NP_SE_RE.sub(" ", t)
+
+    def _bracket(m):
+        g = m.group(0)
+        if re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", g) and not _NP_NOISE_RE.search(g):
+            return " " + g + " "
+        return " "
+
+    t = re.sub(r"[\[\(\{][^\]\)\}]*[\]\)\}]", _bracket, t)
+    year = None
+    ym = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", t)
+    if ym and ym.start() > 0:
+        year = int(ym.group(1))
+        t = t[:ym.start()] + " " + t[ym.end():]
+    t = _NP_NOISE_RE.sub(" ", t)
+    t = re.sub(r"[\[\]\(\)\{\}]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip(" -–—|,.")
+    return t, year, is_series
+
+
+def _np_film_facts_fetch(np_):
+    """TMDB facts for the film/series on screen. Never raises."""
+    t0 = time.time()
+    clean, year, is_series = np_clean_title(np_["title"])
+    facts = {"player_title": np_["title"], "clean_title": clean, "year_in_title": year, "is_series_hint": is_series}
+    if not clean:
+        return facts
+    try:
+        cands = _tmdb_candidates(clean, "tv" if is_series else None)
+        want = norm(clean)
+        best, best_key = None, None
+        for m in cands:
+            names = [m.get("title"), m.get("name"), m.get("original_title"), m.get("original_name")]
+            sim = max((_sim(want, n) for n in names if n), default=0.0)
+            my = (m.get("release_date") or m.get("first_air_date") or "")[:4]
+            ybonus = 0.3 if (year and my == str(year)) else (-0.2 if (year and my and my != str(year)) else 0)
+            key = (round(sim + ybonus, 3), m.get("popularity") or 0)
+            if best_key is None or key > best_key:
+                best, best_key = m, key
+        if best is None or best_key[0] < 0.5:
+            log("now playing tmdb no match", clean)
+            return facts
+        kind = best.get("_kind") or ("tv" if is_series else "movie")
+        facts.update({"tmdb_id": best.get("id"), "kind": kind, "title": best.get("title") or best.get("name"),
+                      "original_title": best.get("original_title") or best.get("original_name"),
+                      "year": (best.get("release_date") or best.get("first_air_date") or "")[:4],
+                      "rating": round(best.get("vote_average") or 0, 1), "overview": best.get("overview") or ""})
+        try:
+            det = tmdb("%s/%d" % (kind, best["id"]), timeout=6)
+            facts["genres"] = [g.get("name") for g in det.get("genres") or [] if g.get("name")]
+            if not facts["overview"]:
+                facts["overview"] = det.get("overview") or ""
+            if kind == "tv":
+                facts["creators"] = [c.get("name") for c in det.get("created_by") or [] if c.get("name")]
+                facts["seasons"] = det.get("number_of_seasons")
+        except Exception as e:
+            log("now playing tmdb details fail", type(e).__name__)
+        try:
+            cr = tmdb("%s/%d/credits" % (kind, best["id"]), timeout=6)
+            facts["cast"] = [c.get("name") for c in (cr.get("cast") or [])[:6] if c.get("name")]
+            dirs = [c.get("name") for c in (cr.get("crew") or []) if c.get("job") == "Director" and c.get("name")]
+            if dirs:
+                facts["director"] = dirs[:2]
+        except Exception as e:
+            log("now playing tmdb credits fail", type(e).__name__)
+    except Exception as e:
+        log("now playing tmdb fail", type(e).__name__)
+    log("now playing tmdb facts %.1fs %r -> %r" % (time.time() - t0, clean, facts.get("title")))
+    return facts
+
+
+# ---------------- VOI-22: now-playing facts cache + background pre-fetch
+NP_CACHE_TTL = 20 * 60      # good facts live 20 min
+NP_CACHE_NEG_TTL = 90       # failed/partial fetches are retried after 90 s
+NP_CACHE_MAX = 30
+NP_PREFETCH_INTERVAL = 6.0
+NP_INFLIGHT_WAIT = 40       # max wait for a fetch started by another thread
+
+
+class _NpFactsCache:
+    """Thread-safe TTL cache of now-playing facts with in-flight deduplication: concurrent requests for
+    the same key (user question + background pre-fetcher) share one yt-dlp/TMDB fetch."""
+
+    def __init__(self, ttl=NP_CACHE_TTL, neg_ttl=NP_CACHE_NEG_TTL, maxsize=NP_CACHE_MAX, clock=time.time):
+        self.ttl, self.neg_ttl, self.maxsize, self.clock = ttl, neg_ttl, maxsize, clock
+        self.lock = threading.Lock()
+        self.data = {}      # key -> (expires_at, value, stored_at)
+        self.alias = {}     # secondary key (title) -> primary key (video id)
+        self.inflight = {}  # key -> threading.Event
+        self.hits = self.misses = self.waits = 0
+
+    def _resolve(self, key):
+        seen = 0
+        while key in self.alias and seen < 4:
+            key = self.alias[key]
+            seen += 1
+        return key
+
+    def _get_locked(self, key):
+        key = self._resolve(key)
+        ent = self.data.get(key)
+        if not ent:
+            return None
+        if ent[0] <= self.clock():
+            self.data.pop(key, None)
+            return None
+        return ent[1]
+
+    def get(self, key):
+        with self.lock:
+            v = self._get_locked(key)
+            if v is not None:
+                self.hits += 1
+            return dict(v) if isinstance(v, dict) else v
+
+    def has(self, key):
+        with self.lock:
+            return self._get_locked(key) is not None
+
+    def put(self, key, value, ok=True):
+        with self.lock:
+            self._put_locked(key, value, ok)
+
+    def _put_locked(self, key, value, ok):
+        now = self.clock()
+        self.data[key] = (now + (self.ttl if ok else self.neg_ttl), dict(value) if isinstance(value, dict) else value, now)
+        while len(self.data) > self.maxsize:
+            oldest = min(self.data, key=lambda k: self.data[k][2])
+            self.data.pop(oldest, None)
+            for a in [a for a, t in self.alias.items() if t == oldest]:
+                self.alias.pop(a, None)
+
+    def add_alias(self, alias_key, key):
+        if alias_key and key and alias_key != key:
+            with self.lock:
+                self.alias[alias_key] = key
+
+    def get_or_fetch(self, key, fetch, is_ok, aliases=()):
+        """Return cached facts for key, or run fetch() once. aliases: secondary keys that were only
+        resolvable after the fetch (e.g. video id found by title search) -> callable(value) -> list."""
+        while True:
+            with self.lock:
+                v = self._get_locked(key)
+                if v is not None:
+                    self.hits += 1
+                    return dict(v) if isinstance(v, dict) else v
+                pkey = self._resolve(key)
+                ev = self.inflight.get(pkey) or self.inflight.get(key)
+                if ev is None:
+                    ev = threading.Event()
+                    self.inflight[key] = ev
+                    self.misses += 1
+                    owner = True
+                else:
+                    self.waits += 1
+                    owner = False
+            if owner:
+                break
+            ev.wait(NP_INFLIGHT_WAIT)
+            with self.lock:
+                v = self._get_locked(key)
+            if v is not None:
+                return dict(v) if isinstance(v, dict) else v
+            if not ev.is_set():
+                # the other fetch is still running after the wait budget: fetch ourselves
+                return fetch()
+            # other fetch finished without storing (exception): loop and become the owner
+        try:
+            value = fetch()
+            try:
+                ok = bool(is_ok(value))
+            except Exception:
+                ok = False
+            with self.lock:
+                self._put_locked(key, value, ok)
+                if aliases:
+                    try:
+                        for a in aliases(value) or ():
+                            if a and a != key:
+                                self.alias[a] = key
+                    except Exception:
+                        pass
+            return dict(value) if isinstance(value, dict) else value
+        finally:
+            with self.lock:
+                self.inflight.pop(key, None)
+            ev.set()
+
+    def stats(self):
+        with self.lock:
+            return {"entries": len(self.data), "hits": self.hits, "misses": self.misses, "waits": self.waits,
+                    "inflight": len(self.inflight)}
+
+
+NP_FACTS_CACHE = _NpFactsCache()
+
+
+def _np_yt_title_key(np_):
+    return ("yt-title", norm(np_.get("title") or ""), norm(np_.get("artist") or ""))
+
+
+NP_APP_NAMES = {"mobi.zona": "Zona", "com.seena.app": "Seena", "org.smarttube.stable": "SmartTube",
+                "ru.kinopoisk.tv": "Кинопоиск", "ru.tiardev.kinotrend": "KinoTrend", "top.rootu.lampa": "Lampa",
+                "ru.yourok.num": "NUM", "com.vk.tv": "VK Видео", "com.lazycatsoftware.lmd": "LazyMedia"}
+
+
+def np_untitled_active(np_):
+    """Active player (playing/paused) with a known package but no title and no video_id."""
+    return bool(np_) and bool(np_.get("untitled")) and np_.get("state") in ("playing", "paused") \
+        and bool(np_.get("package")) and not (np_.get("title") or np_.get("video_id"))
+
+
+def np_app_label(pkg):
+    pkg = (pkg or "").strip()
+    if pkg in NP_APP_NAMES:
+        return NP_APP_NAMES[pkg]
+    low = pkg.lower()
+    for key, label in (("smarttube", "SmartTube"), ("liskovsoft", "SmartTube"), ("zona", "Zona"), ("seena", "Seena"),
+                       ("kinopoisk", "Кинопоиск"), ("kinotrend", "KinoTrend"), ("lampa", "Lampa"),
+                       ("vk.tv", "VK Видео"), ("lmd", "LazyMedia")):
+        if key in low:
+            return label
+    return pkg or "приложения"
+
+
+def np_facts_key(np_):
+    """Cache key for the facts of the item on screen, or None if it cannot be identified."""
+    if not np_:
+        return None
+    if np_is_youtube(np_):
+        vid = np_.get("video_id") or ""
+        if vid:
+            return ("yt", vid)
+        if np_bogus_title(np_.get("title")):
+            return None
+        return _np_yt_title_key(np_)
+    if not np_.get("video_id") and np_bogus_title(np_.get("title")):
+        return None
+    clean, year, is_series = np_clean_title(np_.get("title") or "")
+    if not clean:
+        return None
+    return ("tmdb", norm(clean), year, bool(is_series))
+
+
+def _np_yt_ok(f):
+    return bool(f) and not f.get("bogus") and bool(f.get("video_id")) and bool(
+        f.get("description") or f.get("transcript_excerpt") or f.get("chapters"))
+
+
+def _np_film_ok(f):
+    return bool(f) and bool(f.get("tmdb_id"))
+
+
+def np_youtube_facts(np_):
+    """Cached YouTube facts (see _np_youtube_facts_fetch)."""
+    key = np_facts_key(np_)
+    if key is None:
+        return _np_youtube_facts_fetch(np_)
+    tkey = _np_yt_title_key(np_)
+    if np_.get("video_id"):
+        NP_FACTS_CACHE.add_alias(tkey, key)  # same video later reported without id -> same entry
+
+    def aliases(f):
+        out = []
+        if f and f.get("video_id"):
+            out.append(tkey)
+            out.append(("yt", f["video_id"]))
+        return out
+
+    t0 = time.time()
+    before = NP_FACTS_CACHE.stats()
+    f = NP_FACTS_CACHE.get_or_fetch(key, lambda: _np_youtube_facts_fetch(np_), _np_yt_ok, aliases)
+    after = NP_FACTS_CACHE.stats()
+    if after["misses"] == before["misses"]:
+        log("now playing cache %s youtube %s %.2fs" % ("hit" if after["hits"] > before["hits"] else "wait",
+                                                    key[1], time.time() - t0))
+    if key[0] == "yt-title" and f and f.get("video_id"):
+        NP_FACTS_CACHE.add_alias(key, ("yt", f["video_id"]))
+    return f
+
+
+def np_film_facts(np_):
+    """Cached TMDB facts (see _np_film_facts_fetch)."""
+    key = np_facts_key(np_)
+    if key is None:
+        return _np_film_facts_fetch(np_)
+    t0 = time.time()
+    before = NP_FACTS_CACHE.stats()
+    f = NP_FACTS_CACHE.get_or_fetch(key, lambda: _np_film_facts_fetch(np_), _np_film_ok)
+    after = NP_FACTS_CACHE.stats()
+    if after["misses"] == before["misses"]:
+        log("now playing cache %s tmdb %r %.2fs" % ("hit" if after["hits"] > before["hits"] else "wait",
+                                                 key[1], time.time() - t0))
+    return f
+
+
+class NpPrefetcher:
+    """Polls VbSearch status every few seconds on loopback; when a new identifiable item is playing or paused,
+    fetches its YouTube/TMDB facts into NP_FACTS_CACHE ahead of the user's question."""
+
+    def __init__(self, interval=NP_PREFETCH_INTERVAL, cache=None):
+        self.interval = interval
+        self.cache = cache if cache is not None else NP_FACTS_CACHE
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.last_key = None
+        self.attempted = {}  # key -> time of last prefetch attempt (avoid hammering failing items)
+        self.prefetched = 0
+
+    def poll_once(self):
+        np_ = get_now_playing()
+        if not np_ or not np_active(np_):
+            self.last_key = None
+            return None
+        key = np_facts_key(np_)
+        if key is None:
+            return None
+        if self.cache.has(key):
+            self.last_key = key
+            return None
+        now = time.time()
+        if self.attempted.get(key, 0) > now - NP_CACHE_NEG_TTL:
+            return None
+        self.attempted[key] = now
+        if len(self.attempted) > 100:
+            self.attempted.clear()
+        t0 = time.time()
+        if np_is_youtube(np_):
+            np_youtube_facts(np_)
+        else:
+            np_film_facts(np_)
+        self.prefetched += 1
+        self.last_key = key
+        log("now playing prefetch %s %.1fs" % (key[1] if len(key) > 1 else key, time.time() - t0))
+        return key
+
+    def _loop(self):
+        while not self.stop_event.wait(self.interval):
+            try:
+                self.poll_once()
+            except Exception as e:
+                log("now playing prefetch error", type(e).__name__, str(e)[:120])
+
+    def start(self):
+        if self.thread is None or not self.thread.is_alive():
+            self.stop_event.clear()
+            self.thread = threading.Thread(target=self._loop, name="np-prefetch", daemon=True)
+            self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+
+
+NP_PREFETCHER = NpPrefetcher()
+
+
+NP_YT_PROMPT = """Ты голосовой помощник ТВ-приставки. Пользователь спросил про ролик, который сейчас открыт на экране: «{q}».
+Данные об этом ролике с YouTube:
+{facts}
+Ответь по-русски, естественно, 2–5 предложений, прямо на вопрос (о чём ролик, кто говорит/участвует и т.п.).
+Опирайся ТОЛЬКО на данные выше; если их мало, честно скажи, что известно. Не используй markdown, списки и ссылки.
+Ничего не выполняй и не используй инструменты."""
+
+NP_FILM_PROMPT = """Ты голосовой помощник ТВ-приставки. Пользователь спросил про фильм или сериал, который сейчас открыт на экране: «{q}».
+Что играет: название в плеере «{player_title}», приложение {pkg}{artist}.
+Данные TMDB:
+{facts}
+Ответь по-русски, естественно, 2–5 предложений, прямо на вопрос (о чём, кто играет, режиссёр, год и т.п.), БЕЗ спойлеров.
+Если данных TMDB нет, ответь по своим знаниям, если уверенно узнаёшь название, иначе просто скажи, что сейчас открыто.
+Не используй markdown, списки и ссылки. Ничего не выполняй и не используй инструменты."""
+
+
+def _np_clean_reply(out):
+    s = (out or "").strip()
+    s = re.sub(chr(96) + "{3}" + r"\w*", "", s).strip()
+    s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)
+    return s.strip()
+
+
+def about_current_media(text):
+    """Answer a question about what is on screen. Returns (reply, []).
+    Uses the now-playing status fetched once per request by answer() when available."""
+    np_ = getattr(REQ_NP, "np", _V21_UNSET)
+    if np_ is _V21_UNSET:
+        np_ = get_now_playing()
+    if np_untitled_active(np_):
+        label = np_app_label(np_.get("package"))
+        log("now playing: active without title", np_.get("package"), np_.get("state"), text)
+        return ("Сейчас в плеере %s что-то %s, но он не сообщает название, поэтому я не могу рассказать, о чём это."
+                % (label, "на паузе" if np_.get("state") == "paused" else "воспроизводится")), []
+    if not np_:
+        log("now playing: nothing active", text)
+        return NP_NOTHING, []
+    short = np_["title"] if len(np_["title"]) <= 60 else np_["title"][:57] + "…"
+    set_progress(NP_PROGRESS % short)
+    t0 = time.time()
+    q = text.replace("»", "").replace("«", "")
+    c = conf()
+    timeout = float(c.get("now_playing_timeout", NP_AGENT_TIMEOUT))
+    if not np_.get("video_id") and np_bogus_title(np_.get("title")) and not np_is_youtube(np_):
+        log("now playing: bogus title %r" % np_.get("title"))
+        return "Не могу определить, что сейчас открыто: плеер не сообщает название. Попробуйте спросить иначе.", []
+    if np_is_youtube(np_):
+        f = np_youtube_facts(np_)
+        if f.get("bogus"):
+            return "Не могу определить, какой ролик сейчас открыт: плеер не сообщает его название. Попробуйте спросить иначе.", []
+        lines = ["Название: %s" % f.get("title"), "Канал: %s" % (f.get("channel") or "неизвестен")]
+        if f.get("duration"):
+            lines.append("Длительность: %s" % _np_mmss(int(f["duration"]) * 1000))
+        if f.get("upload_date"):
+            d = str(f["upload_date"])
+            lines.append("Дата публикации: %s-%s-%s" % (d[:4], d[4:6], d[6:8]) if len(d) == 8 else "Дата публикации: %s" % d)
+        if f.get("chapters"):
+            lines.append("Главы: " + "; ".join(f["chapters"]))
+        if f.get("description"):
+            lines.append("Описание: " + f["description"])
+        if f.get("transcript_excerpt"):
+            lines.append("Фрагмент расшифровки речи: " + f["transcript_excerpt"])
+        prompt = NP_YT_PROMPT.format(q=q, facts="\n".join(lines))
+        branch = "youtube"
+    else:
+        f = np_film_facts(np_)
+        if f.get("tmdb_id"):
+            keep = {k: f.get(k) for k in ("kind", "title", "original_title", "year", "rating", "genres", "overview",
+                                          "cast", "director", "creators", "seasons") if f.get(k)}
+            facts_s = json.dumps(keep, ensure_ascii=False, indent=1)
+        else:
+            facts_s = "нет данных (TMDB не нашёл совпадения по названию «%s»)" % f.get("clean_title")
+        prompt = NP_FILM_PROMPT.format(q=q, player_title=np_["title"].replace("»", ""), pkg=np_.get("package") or "?",
+                                       artist=(", автор/канал «%s»" % np_["artist"]) if np_.get("artist") else "",
+                                       facts=facts_s)
+        branch = "film"
+    try:
+        reply = _np_clean_reply(acp_agent(prompt, timeout))
+    except Exception as e:
+        log("now playing agent fail", type(e).__name__)
+        reply = ""
+    if not reply:
+        if branch == "youtube":
+            reply = "Сейчас открыт ролик «%s»%s." % (f.get("title"), (" на канале %s" % f["channel"]) if f.get("channel") else "")
+            if f.get("description"):
+                reply += " " + re.sub(r"\s+", " ", f["description"])[:300]
+        else:
+            reply = "Сейчас открыто «%s»." % np_["title"]
+            if f.get("overview"):
+                reply += " " + f["overview"]
+    log("now playing %s %.1fs title=%r" % (branch, time.time() - t0, np_["title"]))
+    return reply, []
+
+
+
+# ---------------------------------------------------------------- VOI-21: two-layer routing
+# Layer 1: broad context-aware fast path (no LLM). Layer 2: the warm ACP planner as a semantic intent router
+# for everything the fast rules cannot classify with confidence (conversational phrasing, STT errors).
+
+
+_RU_NUM = {"ноль": 0, "один": 1, "одну": 1, "одна": 1, "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5,
+           "шесть": 6, "семь": 7, "восемь": 8, "девять": 9, "десять": 10, "пятнадцать": 15, "двадцать": 20,
+           "тридцать": 30, "сорок": 40, "пятьдесят": 50, "шестьдесят": 60, "полторы": 1.5, "полтора": 1.5,
+           "пару": 2, "несколько": 3}
+_V21_POLITE = r"(?:(?:пожалуйста|можно|давай|давайте|а|ну|слушай|так|бот|эй|теперь|и)\s+)*"
+_V21_TAIL = r"(?:\s+(?:пожалуйста|плиз|уже|же))*"
+_V21_MEDIA_W = r"(?:видео|фильм\w*|ролик\w*|сериал\w*|мультик\w*|воспроизведение|просмотр|выпуск\w*|сери[яию]|кино)"
+
+
+def _v21_norm(text):
+    t = (text or "").lower().replace("ё", "е")
+    t = re.sub(r"[^\w\s+\-]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _v21_num(s):
+    if s is None:
+        return None
+    s = s.strip()
+    if re.fullmatch(r"\d+", s):
+        return int(s)
+    return _RU_NUM.get(s)
+
+
+def _v21_full(body):
+    return re.compile(r"^" + _V21_POLITE + "(?:" + body + ")" + _V21_TAIL + "$")
+
+
+_V21_PLAY = _v21_full(
+    r"(?:продолжи|продолжить|продолжай|продолжаем|продолжим|возобнови|возобновить)(?:\s+(?:просмотр|смотреть|воспроизведение|" + _V21_MEDIA_W + r"|дальше))?"
+    r"|продолж\w*\s+(?:просмотр|смотреть)"
+    r"|плей|плэй|play|resume|continue"
+    r"|(?:играй|играть|воспроизведи|воспроизвести)(?:\s+(?:дальше|снова))?"
+    r"|дальше|давай\s+дальше|давайте\s+дальше|поехали|пусть\s+играет"
+    r"|(?:сними|снять|убери|убрать)\s+(?:с\s+)?пауз[уы]"
+    r"|(?:запусти|включи)\s+(?:обратно|снова|дальше)"
+    r"|(?:давай|давайте)\s+(?:смотрим|смотреть|посмотрим)\s+дальше|смотрим\s+дальше")
+_V21_PAUSE = _v21_full(
+    r"(?:поставь\s+|поставить\s+|сделай\s+)?(?:на\s+)?пауз[ауе]|pause"
+    r"|подожди|подождите|погоди|секунду|секундочку|минутку"
+    r"|приостанови|приостановить|притормози|тормозни|замри")
+_V21_STOP = _v21_full(
+    r"стоп|stop|хватит|достаточно"
+    r"|останов(?:и|ись|ить|ите)(?:\s+" + _V21_MEDIA_W + r")?"
+    r"|выключи\s+" + _V21_MEDIA_W)
+_V21_NEXT = _v21_full(
+    r"следующ(?:ий|ая|ее|ую|ие)\s+(?:ролик\w*|видео|выпуск\w*|трек|сери[яию]|эпизод\w*|серия|песн\w*|часть)"
+    r"|следующ(?:ий|ая|ее)|переключи\s+дальше|пропусти(?:\s+(?:это|этот|эту|" + _V21_MEDIA_W + r"))?|некст|next")
+_V21_PREV = _v21_full(
+    r"предыдущ(?:ий|ая|ее|ую)\s+(?:ролик\w*|видео|выпуск\w*|трек|сери[яию]|эпизод\w*|серия|песн\w*|часть)"
+    r"|предыдущ(?:ий|ая|ее)|прошл(?:ая|ую)\s+сери[яию]|верни\s+прошл\w+(?:\s+\w+)?|назад\s+на\s+сери[яию]")
+_V21_NUMW = r"(?:\d+|" + "|".join(_RU_NUM) + r")"
+_V21_VOL_UP = _v21_full(
+    r"(?:сделай\s+|сделать\s+)?(?:звук\s+)?(?:по)?громче(?:\s+(?:звук|" + _V21_NUMW + r"(?:\s+(?:делени\w+|пункт\w+|шаг\w+|процент\w+))?))*"
+    r"|(?:сделай|сделать)\s+звук\s+(?:по)?громче"
+    r"|(?:прибавь|прибавить|добавь|добавить|увеличь|увеличь|подними)\s+(?:звук|громкость|громкость\s+звука)(?:\s+на\s+" + _V21_NUMW + r"(?:\s+\w+)?)?"
+    r"|громкость\s+(?:выше|больше)|погромче\s+сделай")
+_V21_VOL_DOWN = _v21_full(
+    r"(?:сделай\s+|сделать\s+)?(?:звук\s+)?(?:по)?тише(?:\s+(?:звук|" + _V21_NUMW + r"(?:\s+(?:делени\w+|пункт\w+|шаг\w+|процент\w+))?))*"
+    r"|(?:сделай|сделать)\s+звук\s+(?:по)?тише"
+    r"|(?:убавь|убавить|уменьши|уменьшить|снизь|понизь)\s+(?:звук|громкость)(?:\s+на\s+" + _V21_NUMW + r"(?:\s+\w+)?)?"
+    r"|громкость\s+(?:ниже|меньше)|звук\s+потише")
+_V21_MUTE = _v21_full(r"без\s+звука|(?:выключи|выключить|убери|убрать|отключи)\s+звук|мьют|мут|mute|заглуши(?:\s+звук)?")
+_V21_UNMUTE = _v21_full(r"(?:включи|включить|верни|вернуть)\s+звук|сними\s+мьют|unmute|со\s+звуком")
+_V21_SEEK_START = _v21_full(r"(?:(?:перемотай|отмотай|верни|вернись|начни|запусти|давай)\s+)?(?:в\s+начало|сначала|с\s+начала)(?:\s+" + _V21_MEDIA_W + r")?")
+_V21_SEEK = re.compile(
+    r"^" + _V21_POLITE +
+    r"(?:(?:перемотай|перемотать|промотай|промотать|отмотай|отмотать|мотай|перемотка|перейди|прыгни)\s+)?"
+    r"(?:(?P<dir1>вперед|назад)\s*)?"
+    r"(?:на\s+)?(?P<num>" + _V21_NUMW + r")?\s*(?P<unit>секунд\w*|сек|минут\w*|мин|час\w*)?\s*"
+    r"(?:(?P<dir2>вперед|назад))?"
+    r"(?:\s+(?:пожалуйста|плиз))?$")
+
+
+def _v21_steps(t):
+    m = re.search(r"\bна\s+(" + _V21_NUMW + r")\b|\b(" + _V21_NUMW + r")\s+(?:делени|пункт|шаг)", t)
+    if not m:
+        return 1
+    n = _v21_num(m.group(1) or m.group(2))
+    return max(1, min(30, int(n))) if n else 1
+
+
+
+_V21_ROUTER_CMDS = {
+    "play": "play", "resume": "play", "pause": "pause", "stop": "stop", "next": "next", "previous": "previous",
+    "vol_up": "vol_up", "volume_up": "vol_up", "vol_down": "vol_down", "volume_down": "vol_down",
+    "mute": "mute", "unmute": "unmute", "seek_forward": "seek", "seek_back": "seek", "seek_start": "seek_to",
+}
+
+
+def router_control(plan):
+    """Map the Layer-2 router control JSON to an execute_control() dict, or None."""
+    raw = str(plan.get("command") or plan.get("cmd") or "").strip().lower().replace("-", "_")
+    cmd = _V21_ROUTER_CMDS.get(raw)
+    if not cmd:
+        return None
+    out = {"cmd": cmd}
+    if cmd == "seek":
+        try:
+            sec = float(plan.get("seconds") or 0)
+        except Exception:
+            sec = 0
+        if sec <= 0:
+            sec = 10
+        ms = int(sec * 1000)
+        out["delta_ms"] = -ms if raw == "seek_back" else ms
+    elif cmd == "seek_to":
+        out["to_ms"] = 0
+    elif cmd in ("vol_up", "vol_down"):
+        try:
+            out["steps"] = max(1, min(30, int(plan.get("steps") or 1)))
+        except Exception:
+            out["steps"] = 1
+    return out
+
+
+
+# ---------------------------------------------------------------- VOI-27: projector power voice commands
+_V27_PROJ_HPD = "/sys/class/amhdmitx/amhdmitx0/hpd_state"
+_V27_PROJ_FIFO = "/tmp/projector.fifo"
+_V27_PROJ_REG_DRV = "/sys/bus/platform/drivers/reg-fixed-voltage"
+_V27_PROJ_REG_DEV = "fixed@hdmi5v_reg"
+_V27_PROJ_GPIO_DIR = "/sys/class/gpio/gpio455"
+
+_V27_PROJ_ON = _v21_full(
+    r"(?:можешь\s+)?(?:включи|включить|запусти|запустить|разбуди|разбудить)\s+(?:мне\s+)?проектор"
+    r"|проектор\s+(?:включи|включить|запусти|разбуди)")
+_V27_PROJ_OFF = _v21_full(
+    r"(?:можешь\s+)?(?:выключи|выключить|отключи|отключить)\s+(?:мне\s+)?(?:проектор|приставку|бокс|тв\s+бокс)"
+    r"|(?:усыпи|усыпить)\s+(?:приставку|проектор|бокс)"
+    r"|(?:проектор|приставку)\s+(?:выключи|выключить|отключи|отключить)")
+
+
+def parse_projector_power(text):
+    """Fast-path Epson projector / TV-box power voice commands -> 'on' | 'off' | None."""
+    t = _v21_norm(text)
+    if not t or len(t.split()) > 6:
+        return None
+    if _V27_PROJ_ON.match(t):
+        return "on"
+    if _V27_PROJ_OFF.match(t):
+        return "off"
+    return None
+
+
+def _proj_read_hpd():
+    try:
+        with open(_V27_PROJ_HPD, "r") as f:
+            return f.read().strip()
+    except Exception:
+        return "unknown"
+
+
+def _proj_fifo_send(msg):
+    try:
+        fd = os.open(_V27_PROJ_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            os.write(fd, (msg + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        return True
+    except Exception as e:
+        log("projector fifo fail", msg, type(e).__name__, str(e))
+        return False
+
+
+def _proj_pulse_sysfs():
+    """Fallback direct HDMI +5V pulse if host watcher FIFO is unavailable."""
+    try:
+        if os.path.exists(os.path.join(_V27_PROJ_REG_DRV, _V27_PROJ_REG_DEV)):
+            with open(os.path.join(_V27_PROJ_REG_DRV, "unbind"), "w") as f:
+                f.write(_V27_PROJ_REG_DEV)
+        if not os.path.isdir(_V27_PROJ_GPIO_DIR):
+            with open("/sys/class/gpio/export", "w") as f:
+                f.write("455")
+        with open(os.path.join(_V27_PROJ_GPIO_DIR, "direction"), "w") as f:
+            f.write("low")
+        time.sleep(3.5)
+    except Exception as e:
+        log("projector sysfs pulse fail", type(e).__name__, str(e))
+    finally:
+        try:
+            if os.path.isdir(_V27_PROJ_GPIO_DIR):
+                with open(os.path.join(_V27_PROJ_GPIO_DIR, "direction"), "w") as f:
+                    f.write("high")
+                with open("/sys/class/gpio/unexport", "w") as f:
+                    f.write("455")
+        except Exception:
+            pass
+        try:
+            if not os.path.exists(os.path.join(_V27_PROJ_REG_DRV, _V27_PROJ_REG_DEV)):
+                with open(os.path.join(_V27_PROJ_REG_DRV, "bind"), "w") as f:
+                    f.write(_V27_PROJ_REG_DEV)
+        except Exception:
+            pass
+
+
+def execute_projector_power(cmd):
+    if cmd == "on":
+        hpd = _proj_read_hpd()
+        if hpd == "1":
+            log("projector power", "on", "already_on")
+            return "Проектор уже включён.", []
+        ok = _proj_fifo_send("on")
+        if not ok:
+            threading.Thread(target=_proj_pulse_sysfs, daemon=True).start()
+        log("projector power", "on", "hpd=%s" % hpd, "fifo_ok=%s" % ok)
+        return "Включаю проектор.", []
+    if cmd == "off":
+        ok = _proj_fifo_send("off")
+        log("projector power", "off", "fifo_ok=%s" % ok)
+        if ok:
+            return "Отправляю приставку в сон — проектор выключится сам через минуту.", []
+        return "Не удалось отправить приставку в сон — сервис управления питанием не отвечает.", []
+    return "Неизвестная команда питания.", []
+
+
+def np_active(np_):
+    """Something is on screen (playing, paused or buffering)."""
+    return bool(np_)
+
+def parse_control(text, active):
+    """Layer-1 player/volume command -> dict {cmd, ...} or None.
+    active: something is playing or paused. Context-dependent words (дальше, играй, подожди, хватит, …) and all
+    playback commands fire only when active. Volume is context-free (system volume)."""
+    t = _v21_norm(text)
+    if not t or len(t.split()) > 9:
+        return None
+    if not active:
+        return None
+    if _V21_VOL_UP.match(t):
+        return {"cmd": "vol_up", "steps": _v21_steps(t)}
+    if _V21_VOL_DOWN.match(t):
+        return {"cmd": "vol_down", "steps": _v21_steps(t)}
+    if _V21_MUTE.match(t):
+        return {"cmd": "mute"}
+    if _V21_UNMUTE.match(t):
+        return {"cmd": "unmute"}
+    if _V21_PLAY.match(t):
+        return {"cmd": "play"}
+    if _V21_PAUSE.match(t):
+        return {"cmd": "pause"}
+    if _V21_STOP.match(t):
+        return {"cmd": "stop"}
+    if _V21_NEXT.match(t):
+        return {"cmd": "next"}
+    if _V21_PREV.match(t):
+        return {"cmd": "previous"}
+    if _V21_SEEK_START.match(t) and re.search(r"начал|сначала", t):
+        return {"cmd": "seek_to", "to_ms": 0}
+    m = _V21_SEEK.match(t)
+    if m and (m.group("dir1") or m.group("dir2")):
+        verb = re.search(r"\b(?:перемот|промот|отмот|мотай|перемотк|перейди|прыгни)", t)
+        if not (verb or m.group("num") or m.group("unit")):
+            return None  # bare «вперёд»/«назад» is ambiguous
+        d = m.group("dir1") or m.group("dir2")
+        n = _v21_num(m.group("num"))
+        unit = m.group("unit") or ""
+        if n is None:
+            ms = 60000 if unit.startswith("мин") else 10000
+        elif unit.startswith("мин"):
+            ms = n * 60000
+        elif unit.startswith("час"):
+            ms = n * 3600000
+        else:
+            ms = n * 1000
+        ms = int(ms)
+        return {"cmd": "seek", "delta_ms": -ms if d == "назад" else ms}
+    return None
+
+
+_V21_CTRL_URL = {
+    "play": "action=media&cmd=play", "pause": "action=media&cmd=pause", "stop": "action=media&cmd=stop",
+    "next": "action=media&cmd=next", "previous": "action=media&cmd=previous",
+}
+_V21_CTRL_REPLY = {"play": "Продолжаю.", "pause": "Пауза.", "stop": "Остановил.", "next": "Следующее.",
+                   "previous": "Предыдущее.", "vol_up": "Сделал громче.", "vol_down": "Сделал тише.",
+                   "mute": "Звук выключен.", "unmute": "Звук включён.", "seek_to": "Перемотал в начало."}
+
+
+def vb_control(query):
+    """GET VbSearch /control?<query>. Returns parsed JSON (dict) or {"ok": False}. Never raises."""
+    try:
+        d = http_json(conf()["search_url"] + "/control?" + query, timeout=16)
+        return d if isinstance(d, dict) else {"ok": False}
+    except Exception as e:
+        log("vb_control fail", query, type(e).__name__)
+        return {"ok": False, "reason": type(e).__name__}
+
+
+def _v21_dur(ms):
+    s = abs(int(ms)) // 1000
+    if s % 60 == 0 and s >= 60:
+        m = s // 60
+        return "%d %s" % (m, "минуту" if m == 1 else ("минуты" if m < 5 else "минут"))
+    return "%d %s" % (s, "секунду" if s % 10 == 1 and s % 100 != 11 else ("секунды" if s % 10 in (2, 3, 4) and s % 100 not in (12, 13, 14) else "секунд"))
+
+
+def execute_control(c):
+    """Run a parsed control dict through VbSearch /control. Returns (reply, [])."""
+    cmd = c.get("cmd")
+    if cmd in _V21_CTRL_URL:
+        q = _V21_CTRL_URL[cmd]
+    elif cmd in ("vol_up", "vol_down", "mute", "unmute"):
+        d = {"vol_up": "up", "vol_down": "down"}.get(cmd, cmd)
+        q = "action=volume&dir=%s&steps=%d" % (d, int(c.get("steps") or 1))
+    elif cmd == "seek":
+        q = "action=seek&delta_ms=%d" % int(c["delta_ms"])
+    elif cmd == "seek_to":
+        q = "action=seek&to_ms=%d" % int(c.get("to_ms") or 0)
+    else:
+        return "Не понял команду плеера.", []
+    r = vb_control(q)
+    log("control", cmd, q, "ok=%s" % r.get("ok"))
+    if not r.get("ok"):
+        return "Не получилось выполнить команду плеера.", []
+    if cmd == "seek":
+        return "Перемотал %s на %s." % ("назад" if c["delta_ms"] < 0 else "вперёд", _v21_dur(c["delta_ms"])), []
+    return _V21_CTRL_REPLY.get(cmd, "Готово."), []
+
+
+# Layer 2 gate: phrases that look like a question / request / conversation rather than a bare title.
+_V21_CONVO = re.compile(
+    r"^(?:(?:а|ну|и|слушай|так|пожалуйста)\s+)*"
+    r"(?:что|чего|чем|чём|пра|про\s+что|кто|кого|как|какой|какая|какое|какие|какого|где|куда|когда|почему|зачем|сколько|можно|"
+    r"расскажи|расскажите|объясни|поясни|опиши|перескажи|скажи|подскажи|стоит|интересно|правда|"
+    r"можешь|можете|сможешь|давай|давайте|хочу|хочется|мне|пусть|продолж\w*|убавь|прибавь|сделай|"
+    r"поставь|убери|выключи|включи|останови|подожди|верни|перемотай|промотай|отмотай)\b"
+    r"|\b(?:этот|эта|это|этого|этой|этом|тут|здесь|сейчас|вообще)\b"
+    r"|\?$")
+_V21_EXPLICIT = re.compile(r"^(?:пожалуйста\s+)?(?:найди|найти|поищи|поискать|поиск|покажи|показать|включи|открой|запусти)\b")
+
+
+def is_conversational(text):
+    """True if the phrase reads like a question/command/conversation, not a title to search."""
+    raw = (text or "").strip()
+    t = _dnorm(raw)
+    if not t or _V21_EXPLICIT.search(t):
+        return False
+    return bool(_V21_CONVO.search(t)) or raw.endswith("?")
+
+
 def answer(text, context=None):
     t = text.strip()
-    low = t.lower()
     if not t:
         return "Не расслышал запрос.", []
+    try:
+        np_ = get_now_playing()  # VOI-21: fetched once per request, shared by both layers
+    except Exception as e:
+        log("now playing fail", type(e).__name__)
+        np_ = None
+    REQ_NP.np = np_
+    try:
+        return answer_routed(t, context, np_)
+    finally:
+        REQ_NP.np = _V21_UNSET
+
+
+def answer_routed(text, context, np_):
+    t = text.strip()
+    low = t.lower()
+    active = np_active(np_)
     max_cards = conf()["max_cards"]
     # watchlist intents that the app failed to handle locally: never let the planner claim it changed the list
     li = list_intent(t)
     if li:
         log("list intent", li, t)
         return list_intent_answer(li, context)
+    # VOI-27: projector / TV-box power voice commands (context-free fast path)
+    pp = parse_projector_power(t)
+    if pp:
+        log("projector power route", pp, t)
+        return execute_projector_power(pp)
+    # 0a. questions about the video/film currently on screen («о чём этот ролик», «что это за фильм»)
+    # VOI-26: history & media-specific resume queries go straight to Layer-2 agent with unified watch_history
+    hist_resume = is_history_or_resume_query(t)
+    # 0-ctl. VOI-21 Layer 1: player/volume commands (playback commands only while something plays or is paused)
+    ctl = None if hist_resume else parse_control(t, active)
+    if ctl:
+        log("L1 control", ctl, "active=%s" % active, t)
+        return execute_control(ctl)
+    if is_about_current(t):
+        log("now playing route", t)
+        return about_current_media(t)
+    # 0a'. «Расскажи про что ролик» / «про что фильм» / «что за ролик» (no «этот») — only while something plays
+    if is_about_current_loose(t) and np_:
+        log("now playing loose route", t)
+        return about_current_media(t)
+    # 0b. short follow-ups about the current item («кто ведущий?», «какого года этот фильм?») while something plays
+    if is_current_followup(t) and np_:
+        log("now playing follow-up route", t)
+        return about_current_media(t)
+    # 0c. «найди похожее на этот фильм»: replace the reference to the current item with its real title
+    if re.search(r"\b(?:похож\w*\s+на|в стиле)\s+(?:этот|эту|это|этого)\b", _dnorm(t)):
+        if np_:
+            real = np_["title"]
+            if not np_is_youtube(np_):
+                real = np_clean_title(real)[0] or real
+            t2 = re.sub(r"(похож\w*\s+на|в стиле)\s+(этот|эту|это|этого)(\s+(?:фильм\w*|сериал\w*|ролик\w*|видео|мультик\w*|кино))?",
+                        lambda m: m.group(1) + " " + real, t, flags=re.I)
+            if t2 != t:
+                log("now playing similar route", t, "->", t2)
+                t = t2
+                low = t.lower()
     # 0. descriptive search (title forgotten): agent identifies the title, then the usual fast search
-    if is_descriptive(t):
+    if not hist_resume and is_descriptive(t):
         log("descriptive route", t)
         return descriptive_search(t, max_cards)
     # 1. YouTube
-    if YT_RE.search(t):
+    if not hist_resume and YT_RE.search(t):
+        latest = latest_intent(t)
+        if latest:
+            r = latest_answer(latest, max_cards, t)
+            if r is not None:
+                return r
         q = clean_query(t)
         cards = youtube(q, max_cards)
         return ("Вот что нашлось на YouTube по запросу «%s»." % q if cards else "На YouTube ничего не нашлось по «%s»." % q), cards
@@ -1542,9 +3844,12 @@ def answer(text, context=None):
             log("title lookup route", t)
             return r
     # 2d. player-command phrases that the app did not handle locally: never search them as titles
-    if player_command_phrase(t):
+    if not hist_resume and player_command_phrase(t):
         log("player command route", t)
         return PLAYER_CMD_REPLY, []
+    # VOI-21: questions/conversation («а чем этот фильм», «пра что кинцо», «можешь чуток убавить звук») are not
+    # titles: do not search them blindly in the apps, let the Layer-2 router decide.
+    convo = is_conversational(t)
     # 3. title search across apps (short phrases, «найди …»)
     q = clean_query(t)
     if not coll_phrase and not mood:
@@ -1555,7 +3860,7 @@ def answer(text, context=None):
         if ru:
             q = ru
     words = q.split()
-    if not coll_phrase and not mood and (FILLER_RE.match(t) or len(words) <= 4):
+    if not hist_resume and not coll_phrase and not mood and not convo and (FILLER_RE.match(t) or len(words) <= 4):
         films, yts, found_in = apps_search(q)
         cards = films[:max_cards]
         if len(cards) < max_cards:
@@ -1575,7 +3880,41 @@ def answer(text, context=None):
         log("mood route", t)
         return mood_search(t, context)
     # 4. agent planner
-    plan = run_agent(t, context) if context else run_agent(t)
+    try:
+        plan = run_agent(t, context, np_)
+    except Exception as e:
+        log("router fail", type(e).__name__, t)
+        return "Не успел разобрать запрос, попробуйте сказать проще.", []
+    if not isinstance(plan, dict):
+        return "Не понял запрос.", []
+    act = str(plan.get("action") or "").strip().lower()
+    if act == "about_current":
+        log("L2 router about_current", t)
+        if not np_:
+            return NP_NOTHING, []
+        return about_current_media(str(plan.get("question") or "").strip() or t)
+    if act == "resume":
+        hist = plan.get("_hist") or get_apps_history()
+        idx = plan.get("_idx")
+        if idx is None:
+            idx, _ = _history_index(hist)
+        log("L2 router resume", plan.get("media"), plan.get("ids"), t)
+        return build_resume_answer(plan, hist, idx, max_cards)
+    if act == "control":
+        c = router_control(plan)
+        log("L2 router control", c, "active=%s" % active, t)
+        if not c:
+            return plan.get("reply") or "Не понял команду.", []
+        if not active and c["cmd"] not in ("vol_up", "vol_down", "mute", "unmute"):
+            return "Сейчас ничего не воспроизводится, управлять нечем.", []
+        return execute_control(c)
+    if act and not plan.get("kind"):
+        plan["kind"] = {"search": "apps", "recommend": "tmdb_titles", "answer": "answer",
+                       "open_app": "answer", "watchlist": "answer"}.get(act, act)
+        if act == "search" and str(plan.get("source") or plan.get("type") or "").lower() in ("youtube", "yt"):
+            plan["kind"] = "youtube"
+        if act == "open_app" and not plan.get("reply"):
+            plan["reply"] = "Эту команду выполняет само приложение voiceBot."
     kind = plan.get("kind")
     reply = plan.get("reply") or ""
     if kind == "youtube":
@@ -1604,12 +3943,16 @@ def coll_phrase_best(low):
 def process(job_id, text):
     t0 = time.time()
     CURRENT_JOB.id = job_id
+    CURRENT_JOB.text = text  # VOI-24: original phrase (latest/new intent for the YouTube HTML fallback)
     context = JOB_CONTEXT.get(job_id)
     try:
         reply, cards = answer(text, context) if context else answer(text)
         res = {"id": job_id, "status": "done", "text": reply, "cards": cards}
     except subprocess.TimeoutExpired:
         res = {"id": job_id, "status": "done", "text": "Не успел разобрать запрос, попробуйте сказать проще.", "cards": []}
+    except YouTubeUnavailable:
+        log("youtube unavailable", job_id, text)
+        res = {"id": job_id, "status": "done", "text": YT_UNAVAILABLE, "cards": []}
     except Exception as e:
         log("ERROR", job_id, text, traceback.format_exc().replace("\n", " | "))
         res = {"id": job_id, "status": "error", "error": "Не получилось выполнить поиск: %s" % type(e).__name__, "cards": []}
@@ -1705,6 +4048,14 @@ def main():
     srv = ThreadingHTTPServer(("127.0.0.1", int(c["port"])), H)
     srv.daemon_threads = True
     log("bridge listening on 127.0.0.1:%s" % c["port"])
+    atexit.register(ACP.shutdown)
+    atexit.register(NP_PREFETCHER.stop)
+    signal.signal(signal.SIGTERM, _acp_on_signal)
+    signal.signal(signal.SIGINT, _acp_on_signal)
+    if c.get("use_acp", True):
+        ACP.start_background()  # warm up the persistent cursor-agent acp process without blocking the server
+    if c.get("prefetch", True):
+        NP_PREFETCHER.start()  # VOI-22: background pre-fetch of now-playing facts
     srv.serve_forever()
 
 

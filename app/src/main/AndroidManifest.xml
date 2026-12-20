@@ -91,6 +91,11 @@
             android:windowSoftInputMode="adjustPan" />
 
         <activity
+            android:name=".HelpActivity"
+            android:exported="false"
+            android:screenOrientation="landscape" />
+
+        <activity
             android:name=".voice.VoiceTriggerActivity"
             android:excludeFromRecents="true"
             android:exported="true"

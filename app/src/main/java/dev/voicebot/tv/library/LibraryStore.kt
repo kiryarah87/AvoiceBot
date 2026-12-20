@@ -129,6 +129,10 @@ internal class LibraryStore internal constructor(private val file: File) {
         write()
     }
 
+    fun retitleHistory(id: String, title: String, openUrl: String?) = edit { snap ->
+        snap.copy(history = LibraryBook.retitle(snap.history, id, title, openUrl))
+    }
+
     fun clearFresh(id: String) = edit { snap ->
         snap.copy(
             items = snap.items.map { item ->

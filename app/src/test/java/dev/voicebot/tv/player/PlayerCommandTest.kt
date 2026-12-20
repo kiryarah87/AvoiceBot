@@ -129,6 +129,32 @@ class PlayerCommandTest {
     }
 
     @Test
+    fun aCappedSeekShowsTheActualDistance() {
+        val body = ControlBodies.parse(
+            """{"ok":true,"capped":true,"actual_delta_ms":1020000,"requested_delta_ms":3600000}""",
+        )
+        assertEquals(true, body?.ok)
+        assertEquals(true, body?.capped)
+        assertEquals(1_020_000L, body?.actualDeltaMs)
+        assertEquals(3_600_000L, body?.requestedDeltaMs)
+        assertEquals(
+            "⏩ +17 мин (лимит)",
+            PlayerMessages.success(PlayerCommand.SeekDelta(3_600_000L), body!!),
+        )
+        assertEquals(
+            "⏪ −17 мин (лимит)",
+            PlayerMessages.success(
+                PlayerCommand.SeekDelta(-3_600_000L),
+                body.copy(actualDeltaMs = -1_020_000L),
+            ),
+        )
+        assertEquals(
+            "⏩ +1 ч",
+            PlayerMessages.success(PlayerCommand.SeekDelta(3_600_000L), ControlBody(ok = true)),
+        )
+    }
+
+    @Test
     fun confirmationLabels() {
         assertEquals("⏸ Пауза", PlayerCommands.label(PlayerCommand.Pause))
         assertEquals("▶ Продолжаю", PlayerCommands.label(PlayerCommand.Resume))
@@ -176,5 +202,43 @@ class PlayerCommandTest {
     fun openChatPhrase() {
         assertEquals(true, ChatPhrases.isOpenChat("открой чат"))
         assertEquals(false, ChatPhrases.isOpenChat("открой лампу"))
+    }
+
+    @Test
+    fun botSettingsAndHelpStayOnTheDevice() {
+        val settings = listOf(
+            "открой настройки бота",
+            "настройки бота",
+            "открой настройки voicebot",
+            "открой настройки войсбота",
+            "настройки voicebot",
+            "настройки войсбота",
+            "перейди в настройки бота",
+            "Открой настройки VoiceBot",
+        )
+        val help = listOf(
+            "открой справку",
+            "покажи справку",
+            "справка",
+            "справка по командам",
+            "открой справку по командам",
+            "покажи команды",
+            "какие есть команды",
+            "Какие есть команды?",
+            "голосовые команды",
+            "помощь",
+        )
+        settings.forEach { phrase ->
+            assertEquals(phrase, ScreenCommand.Settings, ScreenPhrases.parse(phrase))
+        }
+        help.forEach { phrase ->
+            assertEquals(phrase, ScreenCommand.Help, ScreenPhrases.parse(phrase))
+        }
+        assertNull(ScreenPhrases.parse("открой настройки"))
+        assertNull(ScreenPhrases.parse("перейди в настройки"))
+        assertNull(ScreenPhrases.parse("Открой настройки"))
+        assertNull(ScreenPhrases.parse("Перейди в настройки"))
+        assertNull(ScreenPhrases.parse("открой лампу"))
+        assertNull(ScreenPhrases.parse("включи ютуб"))
     }
 }

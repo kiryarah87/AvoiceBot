@@ -44,10 +44,11 @@ class MoodPhraseTest {
 
     @Test
     fun playAndResumeStaySplit() {
-        assertEquals(LibraryCommand.ResumeLatest, LibraryCommands.parse("продолжи"))
+        assertNull(LibraryCommands.parse("продолжи"))
         assertTrue(PlayerCommands.parse("продолжи") is PlayerCommand.Resume)
         assertTrue(PlayerCommands.parse("играй") is PlayerCommand.Resume)
-        assertTrue(LibraryCommands.parse("продолжи фильм") is LibraryCommand.ResumeLatest)
+        assertNull(LibraryCommands.parse("продолжи фильм"))
+        assertNull(PlayerCommands.parse("продолжи фильм"))
         assertFalse(MoodPhrases.isMood("продолжи"))
         assertFalse(MoodPhrases.isMood("продолжи фильм"))
         assertFalse(MoodPhrases.isMood("включи ютуб"))

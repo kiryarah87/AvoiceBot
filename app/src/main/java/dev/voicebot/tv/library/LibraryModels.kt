@@ -53,6 +53,7 @@ internal data class PlaySample(
     val title: String?,
     val positionMs: Long,
     val durationMs: Long,
+    val openUrl: String? = null,
 )
 
 internal const val KIND_FILM = "film"

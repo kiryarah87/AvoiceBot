@@ -102,6 +102,9 @@ class SettingsActivity : Activity() {
             binding.tokenRow.isActivated = hasFocus
             binding.tokenField.isActivated = hasFocus
         }
+        binding.helpButton.setOnClickListener {
+            startActivity(Intent(this, HelpActivity::class.java))
+        }
         binding.saveButton.setOnClickListener { save() }
         binding.sampleButton.setOnClickListener { showSample() }
         binding.closeButton.setOnClickListener { finish() }
@@ -241,8 +244,22 @@ class SettingsActivity : Activity() {
             row.findViewById<android.widget.TextView>(R.id.option_label).text = label
             row.findViewById<ImageView>(R.id.option_check).visibility = View.GONE
             row.setOnClickListener {
-                if (LibraryLaunch.open(this, item)) finish()
-                else binding.settingsStatus.text = "Не удалось открыть «${item.title}»"
+                row.isEnabled = false
+                Thread {
+                    val opened = try {
+                        LibraryLaunch.open(this, item)
+                    } catch (_: Exception) {
+                        false
+                    }
+                    runOnUiThread {
+                        if (isFinishing) return@runOnUiThread
+                        if (opened) finish()
+                        else {
+                            row.isEnabled = true
+                            binding.settingsStatus.text = "Не удалось открыть «${item.title}»"
+                        }
+                    }
+                }.start()
             }
             binding.watchList.addView(row)
         }

@@ -2,6 +2,7 @@ package dev.voicebot.tv.library
 
 import dev.voicebot.tv.apps.Fuzzy
 import dev.voicebot.tv.apps.TextFold
+import dev.voicebot.tv.open.OpenPlanner
 import dev.voicebot.tv.player.PlayerClock
 import kotlin.math.abs
 
@@ -57,6 +58,19 @@ internal object LibraryRules {
         return true
     }
 
+    fun realTitle(title: String?): String? = title?.trim()?.takeIf { keepPlayTitle(it) }
+
+    /**
+     * A status title of "OK" must not be replaced with another video's title.
+     * [sameVideoTitle] is the title already stored for this exact video id.
+     */
+    fun playbackTitle(statusTitle: String?, sameVideoTitle: String?, resolvedTitle: String?): String {
+        realTitle(statusTitle)?.let { return it }
+        realTitle(sameVideoTitle)?.let { return it }
+        realTitle(resolvedTitle)?.let { return it }
+        return statusTitle?.trim().orEmpty()
+    }
+
     fun resumePaused(state: String?): Boolean = state == "paused"
 
     fun sameTitle(left: String, right: String): Boolean {
@@ -88,6 +102,39 @@ internal object LibraryRules {
         val pkg = packageName?.lowercase().orEmpty()
         return pkg.contains("youtube") || pkg.contains("smarttube")
     }
+
+    fun isSmartTube(packageName: String?): Boolean {
+        return packageName?.lowercase()?.contains("smarttube") == true
+    }
+
+    fun isZona(packageName: String?): Boolean {
+        return packageName?.trim()?.equals(OpenPlanner.ZONA_PACKAGE, ignoreCase = true) == true
+    }
+
+    private val youtubeId = Regex("""^[A-Za-z0-9_-]{11}$""")
+
+    /** A SmartTube search intent is not a video. `library://` links are in-app actions. */
+    fun isSearchIntent(raw: String?): Boolean {
+        val lower = raw?.trim()?.lowercase().orEmpty()
+        if (lower.isEmpty()) return false
+        return lower.contains("android.intent.action.search") || lower.contains("searchableactivity")
+    }
+
+    fun playableUrl(raw: String?): String? {
+        val value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (value.startsWith("library://")) return null
+        if (isSearchIntent(value)) return null
+        return value
+    }
+
+    fun youtubeId(raw: String?): String? = raw?.trim()?.takeIf { youtubeId.matches(it) }
+
+    fun youtubeWatch(videoId: String?): String? {
+        val id = youtubeId(videoId) ?: return null
+        return "https://www.youtube.com/watch?v=$id"
+    }
+
+    fun videoIdOf(url: String?): String? = youtubeId(url?.let(OpenPlanner::extractYoutubeId))
 
     fun acceptDuration(durationMs: Long, youtube: Boolean): Boolean {
         if (durationMs <= 0L) return true
@@ -131,24 +178,66 @@ internal object LibraryRules {
         return pool[roll(pool.size).coerceIn(0, pool.lastIndex)]
     }
 
-    fun resumeChoice(entries: List<HistoryEntry>, now: Long, title: String?): ResumeChoice {
+    /** File managers report playback, but they are not a video to resume. */
+    fun isUtilityPackage(packageName: String?): Boolean {
+        val pkg = packageName?.trim()?.lowercase().orEmpty()
+        if (pkg.isEmpty()) return false
+        return pkg == "com.ghisler.android.totalcommander" ||
+            pkg.startsWith("com.ghisler.android.totalcommander.")
+    }
+
+    /**
+     * Tracker tags and a release tail are not part of the title.
+     * `[KT] Рокки — это я (2026) / WEB-DL 2160p SDR` becomes `Рокки — это я`.
+     */
+    fun cleanTorrentTitle(raw: String): String {
+        var text = raw.trim()
+        val slash = text.indexOf('/')
+        if (slash >= 0 && looksLikeRelease(text.substring(slash + 1))) {
+            text = text.substring(0, slash)
+        }
+        text = bracketGroups.replace(text, " ")
+        text = releaseTokens.replace(text, " ")
+        text = text.replace(Regex("""\s+"""), " ").trim()
+        return text.trim { it.isWhitespace() || it == '-' || it == '–' || it == '—' || it == '|' || it == '.' || it == ',' }
+    }
+
+    fun resumeChoice(
+        entries: List<HistoryEntry>,
+        now: Long,
+        title: String?,
+        kind: String? = null,
+        latestOnly: Boolean = false,
+    ): ResumeChoice {
+        val usable = entries.filterNot { isUtilityPackage(it.packageName) }
+        val scoped = if (kind == null) usable else usable.filter { it.kind.equals(kind, true) }
         if (title != null) {
-            val hits = entries.filter { sameTitle(it.title, title) }.sortedByDescending { it.lastSeen }
+            val hits = scoped.filter { sameTitle(it.title, title) }.sortedByDescending { it.lastSeen }
             if (hits.isEmpty()) return ResumeChoice.None
             val open = hits.filterNot { it.finished }
             val pool = open.ifEmpty { hits }
+            if (latestOnly) return ResumeChoice.One(pool.first())
             if (pool.size == 1) return ResumeChoice.One(pool.first())
             return ResumeChoice.Many(pool)
         }
-        val week = entries
+        val pool = scoped
             .filter { !it.finished && now - it.lastSeen in 0..WEEK_MS }
             .sortedByDescending { it.lastSeen }
-        if (week.isEmpty()) return ResumeChoice.None
-        if (week.size == 1) return ResumeChoice.One(week.first())
-        val gap = week[0].lastSeen - week[1].lastSeen
-        if (gap >= CLEAR_GAP_MS) return ResumeChoice.One(week.first())
-        return ResumeChoice.Many(week)
+        if (pool.isEmpty()) return ResumeChoice.None
+        if (latestOnly || pool.size == 1) return ResumeChoice.One(pool.first())
+        val gap = pool[0].lastSeen - pool[1].lastSeen
+        if (gap >= CLEAR_GAP_MS) return ResumeChoice.One(pool.first())
+        return ResumeChoice.Many(pool)
     }
+
+    private fun looksLikeRelease(text: String): Boolean = releaseTokens.containsMatchIn(text)
+
+    private val bracketGroups = Regex("""\[[^\]]*\]|\([^)]*\)|\{[^}]*\}""")
+    private val releaseTokens = Regex(
+        """(?i)\b(?:web[-\s]?dl|web[-\s]?rip|webrip|bluray|bdrip|bdremux|hdtv|dvdrip|hdrip|""" +
+            """2160p|1080p|720p|480p|4320p|sdr|hdr10\+?|hdr|hevc|x265|x264|h\.?264|h\.?265|""" +
+            """aac|ac3|dts(?:-hd)?|remux)\b""",
+    )
 
     fun weekHistory(entries: List<HistoryEntry>, now: Long): List<HistoryEntry> {
         return entries

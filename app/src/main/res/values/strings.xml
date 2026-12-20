@@ -93,6 +93,7 @@
     <string name="type_youtube">YouTube</string>
     <string name="type_film">Фильм</string>
     <string name="type_link">Ссылка</string>
+    <string name="help_commands">Справка по командам</string>
     <string name="settings_title">Настройки voiceBot</string>
     <string name="settings_intro">Локальная отладка пишет команды в файл и ждёт ответ от adb. HTTP отправляет команду на сервер и опрашивает его, пока не придёт ответ.</string>
     <string name="mode_debug">Локальная отладка</string>

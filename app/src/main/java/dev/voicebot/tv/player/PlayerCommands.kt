@@ -27,6 +27,7 @@ internal object PlayerCommands {
         "сделай", "сделать", "прибавь", "убавь",
     )
     private val trailing = setOf("пожалуйста", "плиз", "please", "фильм", "видео", "плеер", "ролик")
+    private val contentTrail = setOf("фильм", "видео", "плеер", "ролик")
     private val searchLeads = setOf(
         "найди", "найти", "открой", "открыть", "запусти", "запустить", "покажи", "поищи", "поиск", "ищи",
     )
@@ -179,10 +180,7 @@ internal object PlayerCommands {
             PlayerCommand.PlayPause -> "⏯ Пауза"
             PlayerCommand.Stop -> "⏸ Пауза"
             PlayerCommand.Close -> "⏹ Закрыл"
-            is PlayerCommand.SeekDelta -> {
-                val text = PlayerClock.span(kotlin.math.abs(command.deltaMs))
-                if (command.deltaMs >= 0) "⏩ +$text" else "⏪ −$text"
-            }
+            is PlayerCommand.SeekDelta -> seekLabel(command.deltaMs, capped = false)
             is PlayerCommand.SeekTo -> if (command.toMs == 0L) "⏪ В начало" else "⏩ ${PlayerClock.clock(command.toMs)}"
             PlayerCommand.Next -> "⏭ Следующая серия"
             PlayerCommand.Previous -> "⏮ Предыдущая серия"
@@ -196,6 +194,12 @@ internal object PlayerCommands {
             PlayerCommand.Elapsed -> "Сколько идёт"
             is PlayerCommand.Subtitles -> if (command.on) "💬 Субтитры" else "💬 Без субтитров"
         }
+    }
+
+    fun seekLabel(deltaMs: Long, capped: Boolean): String {
+        val text = PlayerClock.span(kotlin.math.abs(deltaMs))
+        val base = if (deltaMs >= 0) "⏩ +$text" else "⏪ −$text"
+        return if (capped) "$base (лимит)" else base
     }
 
     private fun tokenize(raw: String): List<String> {
@@ -233,7 +237,10 @@ internal object PlayerCommands {
     private fun exact(tokens: List<String>): PlayerCommand? {
         exact[tokens.joinToString(" ")]?.let { return it }
         if (tokens.size > 1 && tokens.last() in trailing) {
-            return exact[tokens.dropLast(1).joinToString(" ")]
+            val command = exact[tokens.dropLast(1).joinToString(" ")] ?: return null
+            // «продолжи фильм» is a bridge resume, not an unpause. «останови фильм» still pauses.
+            if (command is PlayerCommand.Resume && tokens.last() in contentTrail) return null
+            return command
         }
         return null
     }
@@ -362,6 +369,45 @@ internal object ChatPhrases {
     fun isOpenChat(raw: String): Boolean = TextFold.fold(raw) in open
 }
 
+internal sealed class ScreenCommand {
+    data object Settings : ScreenCommand()
+    data object Help : ScreenCommand()
+}
+
+/**
+ * voiceBot's own screens. «Открой настройки» is not here: that alias opens
+ * Android TV system settings.
+ */
+internal object ScreenPhrases {
+    private val settings = setOf(
+        "открой настройки бота",
+        "настройки бота",
+        "открой настройки voicebot",
+        "открой настройки войсбота",
+        "настройки voicebot",
+        "настройки войсбота",
+        "перейди в настройки бота",
+    )
+    private val help = setOf(
+        "открой справку",
+        "покажи справку",
+        "справка",
+        "справка по командам",
+        "открой справку по командам",
+        "покажи команды",
+        "какие есть команды",
+        "голосовые команды",
+        "помощь",
+    )
+
+    fun parse(raw: String): ScreenCommand? {
+        val text = TextFold.fold(raw)
+        if (text in settings) return ScreenCommand.Settings
+        if (text in help) return ScreenCommand.Help
+        return null
+    }
+}
+
 internal object PlayerClock {
     fun span(ms: Long): String {
         val abs = kotlin.math.abs(ms)
@@ -420,6 +466,17 @@ internal object PlayerMessages {
      * because the player has no playback position. Only `ok: false` is a failure.
      */
     fun accepted(body: ControlBody): Boolean = body.ok
+
+    /** Success text. A capped seek shows the distance that actually ran. */
+    fun success(command: PlayerCommand, body: ControlBody): String {
+        val actual = body.actualDeltaMs
+        if (body.capped && actual != null &&
+            (command is PlayerCommand.SeekDelta || command is PlayerCommand.SeekTo)
+        ) {
+            return PlayerCommands.seekLabel(actual, capped = true)
+        }
+        return PlayerCommands.label(command)
+    }
 
     /** What to say when the helper did not confirm the command. Never the success label. */
     fun denied(command: PlayerCommand): String {

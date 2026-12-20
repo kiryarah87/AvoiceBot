@@ -31,21 +31,29 @@ object ContentOpener {
                 false
             }
             is CardLaunch.IntentUri -> {
-                val opened = openIntentUri(context, launch.uri)
-                if (opened) remember(card, launch.uri, AppSources.packageName(card) ?: AppSources.packageFromIntent(launch.uri))
+                val pkg = card.sourcePackage?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: zonaIntentPackage(launch.uri)
+                    ?: AppSources.packageName(card)
+                    ?: AppSources.packageFromIntent(launch.uri)
+                val opened = openIntentUri(context, launch.uri, pkg)
+                if (opened) remember(card, launch.uri, pkg)
                 opened
             }
             is CardLaunch.Views -> openViews(context, card, launch.plan)
         }
     }
 
-    private fun openIntentUri(context: Context, uri: String): Boolean {
+    private fun openIntentUri(context: Context, uri: String, packageName: String?): Boolean {
         val intent = try {
             Intent.parseUri(uri, Intent.URI_INTENT_SCHEME)
         } catch (error: URISyntaxException) {
             Log.w(Logx.TAG, "intent: URI could not be parsed", error)
             return false
         }
+        if (intent.component == null && intent.`package`.isNullOrBlank()) {
+            packageName?.takeIf { it.isNotBlank() }?.let { intent.setPackage(it) }
+        }
+        intent.action = intent.action ?: Intent.ACTION_VIEW
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val via = AppLauncher(context).start(intent)
         if (via != null) {
@@ -63,7 +71,7 @@ object ContentOpener {
                 Log.i(Logx.TAG, "Package $pkg is not installed, skipping ${attempt.uri}")
                 continue
             }
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(attempt.uri)).apply {
+            val intent = Intent(attempt.action, Uri.parse(attempt.uri)).apply {
                 if (pkg != null) setPackage(pkg)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -93,11 +101,15 @@ object ContentOpener {
                 year = LibraryRules.yearOf(card.subtitle, card.title),
                 tmdbId = LibraryRules.tmdbId(card.openUrl, card.imageUrl, card.subtitle),
                 packageName = pkg,
-                openUrl = url,
+                openUrl = LibraryRules.playableUrl(url),
                 kind = kind,
                 poster = card.imageUrl,
             ),
         )
+    }
+
+    private fun zonaIntentPackage(uri: String): String? {
+        return OpenPlanner.ZONA_PACKAGE.takeIf { uri.contains("mobi.zona/movie/", ignoreCase = true) }
     }
 
     private fun appPackage(card: ResultCard): String? {

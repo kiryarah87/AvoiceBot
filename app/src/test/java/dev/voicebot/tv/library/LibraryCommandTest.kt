@@ -60,30 +60,13 @@ class LibraryCommandTest {
     @Test
     fun historyPhrases() {
         val cases = listOf(
-            "продолжи смотреть" to LibraryCommand.ResumeLatest,
-            "что я смотрел" to LibraryCommand.ResumeLatest,
-            "продолжи фильм" to LibraryCommand.ResumeLatest,
-            "включи то, что смотрел вчера" to LibraryCommand.ResumeLatest,
-            "включи то что я смотрел вчера" to LibraryCommand.ResumeLatest,
-            "продолжи сериал" to LibraryCommand.ResumeLatest,
-            "продолжи смотреть фильм" to LibraryCommand.ResumeLatest,
-            "играй фильм" to LibraryCommand.ResumeLatest,
-            "продолжи" to LibraryCommand.ResumeLatest,
-            "продолжи просмотр" to LibraryCommand.ResumeLatest,
-            "продолжить просмотр" to LibraryCommand.ResumeLatest,
-            "продолжай смотреть" to LibraryCommand.ResumeLatest,
-            "играть дальше" to LibraryCommand.ResumeLatest,
-            "resume" to LibraryCommand.ResumeLatest,
-            "продолжи смотреть Дюну" to LibraryCommand.ResumeTitle("дюну"),
-            "продолжи Дюну" to LibraryCommand.ResumeTitle("дюну"),
-            "продолжи фильм Дюна" to LibraryCommand.ResumeTitle("дюна"),
             "что я смотрел на этой неделе" to LibraryCommand.HistoryWeek,
             "покажи историю" to LibraryCommand.HistoryWeek,
             "удали из истории Дюну" to LibraryCommand.HistoryRemove("дюну"),
             "убери Дюну из истории" to LibraryCommand.HistoryRemove("дюну"),
             "очисти историю" to LibraryCommand.ClearHistory,
         )
-        assertTrue(cases.size >= 15)
+        assertTrue(cases.size >= 5)
         val missed = cases.mapNotNull { (phrase, expected) ->
             val got = LibraryCommands.parse(phrase)
             if (got == expected) null else "$phrase expected=$expected got=$got"
@@ -139,12 +122,68 @@ class LibraryCommandTest {
         assertNull(LibraryCommands.parse("открой лампу"))
         assertNull(LibraryCommands.parse("поставь чайник"))
         assertNull(LibraryCommands.parse("включи ютуб"))
-        assertEquals(LibraryCommand.ResumeLatest, LibraryCommands.parse("продолжи"))
+        assertNull(LibraryCommands.parse("открой ютуб"))
+        assertNull(LibraryCommands.parse("продолжи"))
+        assertNull(LibraryCommands.parse("продолжить"))
         assertNull(LibraryCommands.parse("играй"))
         assertNull(LibraryCommands.parse("играй дальше"))
-        assertEquals(LibraryCommand.ResumeLatest, LibraryCommands.parse("играть дальше"))
+        assertNull(LibraryCommands.parse("играть дальше"))
         assertEquals(PlayerCommand.Resume, PlayerCommands.parse("продолжи"))
+        assertEquals(PlayerCommand.Resume, PlayerCommands.parse("продолжить"))
         assertEquals(PlayerCommand.Resume, PlayerCommands.parse("играй"))
-        assertEquals(PlayerCommand.Resume, PlayerCommands.parse("продолжи фильм"))
+        assertNull(PlayerCommands.parse("продолжи фильм"))
+        assertNull(PlayerCommands.parse("продолжить фильм"))
+    }
+
+    @Test
+    fun resumePhrasesGoToTheBridge() {
+        val phrases = listOf(
+            "продолжить фильм",
+            "продолжи фильм",
+            "продолжить видео на ютуб",
+            "досмотри голодные игры",
+            "продолжи последний фильм",
+            "продолжи последний сериал",
+            "продолжи последнее кино",
+            "продолжи смотреть последний фильм",
+            "досмотри последний фильм",
+            "включи последний фильм",
+            "включи последний сериал",
+            "продолжи сериал",
+            "продолжи смотреть фильм",
+            "досмотри фильм",
+            "досмотри сериал",
+            "продолжи последний ролик в ютуб",
+            "продолжи последний ролик в ютубе",
+            "продолжи последний ролик на ютубе",
+            "продолжи последнее видео в ютубе",
+            "продолжи последнее видео на ютубе",
+            "продолжи последний ролик",
+            "продолжи последнее видео",
+            "досмотри последний ролик на ютубе",
+            "включи последний ролик в ютубе",
+            "включи последнее видео на ютубе",
+            "продолжи ютуб",
+            "продолжи смотреть ютуб",
+            "продолжи ролик",
+            "продолжи смотреть ролик",
+            "досмотри ролик",
+            "Продолжи последнее",
+            "продолжи фильм Дюна",
+            "продолжи Дюну",
+            "продолжи смотреть",
+            "что я смотрел",
+            "играть дальше",
+            "resume",
+            "играй фильм",
+        )
+        phrases.forEach { phrase ->
+            assertNull(phrase, LibraryCommands.parse(phrase))
+            assertNull(phrase, PlayerCommands.parse(phrase))
+            assertFalse(phrase, PlayerCommands.blocksBridge(phrase))
+        }
+        assertNull(LibraryCommands.parse("Включи ютуб"))
+        assertNull(LibraryCommands.parse("Открой ютуб"))
+        assertEquals(PlayerCommand.Pause, PlayerCommands.parse("останови фильм"))
     }
 }

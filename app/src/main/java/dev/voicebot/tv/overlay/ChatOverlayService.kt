@@ -41,16 +41,20 @@ import dev.voicebot.tv.library.EpisodeWorker
 import dev.voicebot.tv.library.LibraryCenter
 import dev.voicebot.tv.library.LibraryCommand
 import dev.voicebot.tv.library.LibraryCommands
+import dev.voicebot.tv.library.HistoryResolve
 import dev.voicebot.tv.library.LibraryRules
 import dev.voicebot.tv.library.MoodPhrases
 import dev.voicebot.tv.library.PlaySample
 import dev.voicebot.tv.power.PowerCommands
 import dev.voicebot.tv.power.SleepClock
+import dev.voicebot.tv.HelpActivity
 import dev.voicebot.tv.player.ChatPhrases
 import dev.voicebot.tv.player.PlayerCommand
 import dev.voicebot.tv.player.PlayerCommands
 import dev.voicebot.tv.player.PlayerControl
 import dev.voicebot.tv.player.PlayerMessages
+import dev.voicebot.tv.player.ScreenCommand
+import dev.voicebot.tv.player.ScreenPhrases
 import dev.voicebot.tv.protocol.ProtocolException
 import dev.voicebot.tv.protocol.ResultCard
 import dev.voicebot.tv.session.ChatSession
@@ -660,14 +664,42 @@ class ChatOverlayService : Service() {
                 null
             }
             val active = body != null && body.ok && (body.state == "playing" || body.state == "paused")
-            if (remember && active && !body.title.isNullOrBlank()) {
+            val smart = body != null && LibraryRules.isSmartTube(body.packageName)
+            val watch = if (body == null) {
+                null
+            } else {
+                LibraryRules.playableUrl(body.url)
+                    ?: LibraryRules.youtubeWatch(body.videoId).takeIf { smart }
+            }
+            val videoId = LibraryRules.videoIdOf(watch) ?: LibraryRules.youtubeId(body?.videoId)
+            val canRecord = body != null && (!body.title.isNullOrBlank() || (smart && videoId != null))
+            if (remember && active && canRecord) {
                 try {
+                    val sameVideo = if (videoId == null) {
+                        null
+                    } else {
+                        app.library.history().firstOrNull { entry ->
+                            LibraryRules.videoIdOf(entry.openUrl) == videoId &&
+                                LibraryRules.keepPlayTitle(entry.title)
+                        }?.title
+                    }
+                    val resolved = if (
+                        smart && videoId != null &&
+                        LibraryRules.realTitle(body.title) == null &&
+                        sameVideo == null
+                    ) {
+                        HistoryResolve.lookupVideo(videoId)?.title
+                    } else {
+                        null
+                    }
+                    val title = LibraryRules.playbackTitle(body.title, sameVideo, resolved)
                     app.library.notePlayback(
                         PlaySample(
                             packageName = body.packageName,
-                            title = body.title,
+                            title = title,
                             positionMs = body.positionMs ?: 0L,
                             durationMs = body.durationMs ?: 0L,
+                            openUrl = watch,
                         ),
                     )
                 } catch (error: Exception) {
@@ -927,6 +959,19 @@ class ChatOverlayService : Service() {
             refreshDuty()
             return
         }
+        when (val screen = ScreenPhrases.parse(spoken)) {
+            ScreenCommand.Settings -> {
+                Log.i(Logx.TAG, "Open voiceBot settings")
+                openOwnScreen(SettingsActivity::class.java)
+                return
+            }
+            ScreenCommand.Help -> {
+                Log.i(Logx.TAG, "Open command help")
+                openOwnScreen(HelpActivity::class.java)
+                return
+            }
+            null -> Unit
+        }
         val power = PowerCommands.parse(spoken)
         if (power != null) {
             Log.i(Logx.TAG, "Power command ${power.javaClass.simpleName}")
@@ -971,6 +1016,19 @@ class ChatOverlayService : Service() {
             return
         }
         forwardPhrase(spoken, fromPill)
+    }
+
+    private fun openOwnScreen(activity: Class<*>) {
+        hidePill()
+        hidePanel()
+        try {
+            startActivity(
+                Intent(this, activity).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        } catch (error: Exception) {
+            Log.w(Logx.TAG, "Could not open ${activity.simpleName}", error)
+        }
+        refreshDuty()
     }
 
     private fun forwardPhrase(spoken: String, fromPill: Boolean) {

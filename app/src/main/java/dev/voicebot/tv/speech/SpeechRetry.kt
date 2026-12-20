@@ -6,7 +6,21 @@ package dev.voicebot.tv.speech
  * tried once more, still on that same service. A broken binding hops once.
  */
 internal object SpeechRetry {
-    const val ATTEMPT_LIMIT_MS = 6_000L
+    /**
+     * Hard cap on one listen. A long Russian sentence used to be cut at 6 seconds,
+     * because this timer delivers the partial and stops the recognizer.
+     */
+    const val ATTEMPT_LIMIT_MS = 28_000L
+
+    /** Pause that ends an utterance. A mid-sentence breath is shorter than this. */
+    const val COMPLETE_SILENCE_MS = 2_800L
+
+    /** Pause that may end an utterance. Kept under [COMPLETE_SILENCE_MS]. */
+    const val POSSIBLY_COMPLETE_SILENCE_MS = 2_200L
+
+    /** How long to listen before silence can finish a short command. */
+    const val MINIMUM_UTTERANCE_MS = 1_500L
+
     const val RESULT_GRACE_MS = 1_500L
     const val FRESH_DELAY_MS = 150L
     const val ERROR_HOLD_MS = 3_000L

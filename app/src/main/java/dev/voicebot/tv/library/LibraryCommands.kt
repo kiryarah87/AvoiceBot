@@ -1,6 +1,10 @@
 package dev.voicebot.tv.library
 
-/** Local watchlist and resume phrases. A bare «играй» stays null so the player can unpause. */
+/**
+ * Local watchlist and history phrases. Resume phrases («продолжи фильм»,
+ * «досмотри …») stay null so the bridge handles them. A bare «продолжи» also
+ * stays null here; the player unpauses it when media is paused.
+ */
 internal sealed class LibraryCommand {
     data class Add(val title: String) : LibraryCommand()
     data object AddCurrent : LibraryCommand()
@@ -10,6 +14,7 @@ internal sealed class LibraryCommand {
     data object Clear : LibraryCommand()
     data class Watched(val title: String) : LibraryCommand()
     data object ResumeLatest : LibraryCommand()
+    data class ResumeKind(val kind: String, val latestOnly: Boolean = false) : LibraryCommand()
     data class ResumeTitle(val title: String) : LibraryCommand()
     data object HistoryWeek : LibraryCommand()
     data class HistoryRemove(val title: String) : LibraryCommand()
@@ -20,27 +25,7 @@ internal object LibraryCommands {
     private val playerAlone = setOf(
         "играй", "играть", "дальше", "воспроизведи", "воспроизвести",
     )
-    private val resumeNouns = setOf("просмотр", "смотреть", "видео", "фильм")
-    private val resumeBare = Regex(
-        """^(?:продолж(?:и|ить|ай)(?:\s+(?:просмотр|смотреть|видео|фильм))?|играть дальше|resume)$""",
-    )
     private val shownPronouns = setOf("их", "его", "ее", "это", "эти")
-    private val resumeLatest = setOf(
-        "продолжи смотреть",
-        "что я смотрел",
-        "что я смотрела",
-        "продолжи фильм",
-        "продолжи сериал",
-        "включи то что смотрел вчера",
-        "включи то что я смотрел вчера",
-        "включи то что смотрела вчера",
-        "включи то что я смотрел",
-        "включи то что смотрел",
-        "продолжи смотреть фильм",
-        "продолжи смотреть сериал",
-        "играй фильм",
-        "играть фильм",
-    )
     private val historyWeek = setOf(
         "что я смотрел на этой неделе",
         "что я смотрела на этой неделе",
@@ -207,36 +192,6 @@ internal object LibraryCommands {
         historyRemove(text)?.let { return LibraryCommand.HistoryRemove(it) }
         if (text in clearHistory) return LibraryCommand.ClearHistory
         if (text in historyWeek) return LibraryCommand.HistoryWeek
-        if (text in resumeLatest || resumeBare.matches(text)) return LibraryCommand.ResumeLatest
-        val prefixed = listOf(
-            "продолжи смотреть ",
-            "продолжить смотреть ",
-            "продолжай смотреть ",
-            "продолжи фильм ",
-            "продолжить фильм ",
-            "продолжай фильм ",
-            "продолжи сериал ",
-            "продолжить сериал ",
-            "продолжай сериал ",
-            "продолжи видео ",
-            "продолжить видео ",
-            "продолжай видео ",
-            "продолжи просмотр ",
-            "продолжить просмотр ",
-            "продолжай просмотр ",
-        )
-        for (prefix in prefixed) {
-            if (!text.startsWith(prefix)) continue
-            val title = cleanTitle(text.removePrefix(prefix))
-            if (title.isEmpty() || title in resumeNouns) return LibraryCommand.ResumeLatest
-            return LibraryCommand.ResumeTitle(title)
-        }
-        for (stem in listOf("продолжи ", "продолжить ", "продолжай ")) {
-            if (!text.startsWith(stem)) continue
-            val title = cleanTitle(text.removePrefix(stem))
-            if (title.isEmpty() || title in resumeNouns) return LibraryCommand.ResumeLatest
-            return LibraryCommand.ResumeTitle(title)
-        }
         return null
     }
 

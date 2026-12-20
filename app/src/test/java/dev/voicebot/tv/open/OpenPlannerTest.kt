@@ -5,6 +5,7 @@ import dev.voicebot.tv.protocol.ResultCard
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OpenPlannerTest {
@@ -100,6 +101,70 @@ class OpenPlannerTest {
     fun nothingToOpenReturnsNull() {
         assertNull(OpenPlanner.plan(ResultCard(type = "film", title = "Без ссылки")))
         assertNull(OpenPlanner.plan(ResultCard(type = "youtube", title = "Пусто")))
+    }
+
+    @Test
+    fun zonaMovieIsADirectViewForMobiZona() {
+        val url = "https://mobi.zona/movie/5927239"
+        val launch = OpenPlanner.launch(ResultCard(type = "film", title = "Фильм", openUrl = url))
+        val views = launch as CardLaunch.Views
+        assertEquals(
+            OpenAttempt(url, OpenPlanner.ZONA_PACKAGE, OpenPlanner.VIEW_ACTION),
+            views.plan.attempts.single(),
+        )
+        assertEquals("android.intent.action.VIEW", views.plan.attempts.single().action)
+        assertEquals("mobi.zona", views.plan.attempts.single().packageName)
+        assertEquals(url, OpenPlanner.zonaMovie("http://www.mobi.zona/movie/5927239?ref=1"))
+        val intent = "intent://mobi.zona/movie/5927239#Intent;scheme=https;package=mobi.zona;end"
+        assertEquals(
+            CardLaunch.IntentUri(intent),
+            OpenPlanner.launch(ResultCard(type = "film", title = "Фильм", openUrl = intent)),
+        )
+    }
+
+    @Test
+    fun resumeCardsPinTheirSourcePackage() {
+        val youtube = OpenPlanner.plan(
+            ResultCard(
+                type = "youtube",
+                title = "Ролик",
+                videoId = "abcdefghijk",
+                openUrl = "https://www.youtube.com/watch?v=abcdefghijk",
+                sourcePackage = "org.smarttube.stable",
+            ),
+        )!!
+        assertTrue(youtube.attempts.isNotEmpty())
+        assertTrue(youtube.attempts.all { it.packageName == "org.smarttube.stable" })
+        assertTrue(youtube.attempts.all { it.action == OpenPlanner.VIEW_ACTION })
+
+        val seena = OpenPlanner.plan(
+            ResultCard(
+                type = "film",
+                title = "Сериал",
+                openUrl = "seena://play/12",
+                sourcePackage = "com.seena.app",
+            ),
+        )!!
+        assertEquals(OpenAttempt("seena://play/12", "com.seena.app"), seena.attempts.single())
+
+        val pinned = listOf(
+            "ru.yourok.num",
+            "ru.astroapps.hdrezka",
+            "net.gtvbox.videoplayer",
+            "com.lazycatsoftware.lmd",
+        )
+        pinned.forEach { pkg ->
+            val plan = OpenPlanner.plan(
+                ResultCard(
+                    type = "film",
+                    title = "Фильм",
+                    openUrl = "https://example.com/watch",
+                    sourcePackage = pkg,
+                ),
+            )!!
+            assertEquals(pkg, plan.attempts.single().packageName)
+            assertEquals(OpenPlanner.VIEW_ACTION, plan.attempts.single().action)
+        }
     }
 
     @Test

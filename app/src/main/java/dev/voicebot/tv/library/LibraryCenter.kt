@@ -3,6 +3,7 @@ package dev.voicebot.tv.library
 import android.content.Context
 import android.os.Handler
 import android.os.SystemClock
+import dev.voicebot.tv.open.ContentOpener
 import dev.voicebot.tv.player.PlayerControl
 import dev.voicebot.tv.player.PlayerMessages
 import dev.voicebot.tv.player.ResumeHit
@@ -58,6 +59,13 @@ internal class LibraryCenter(
             LibraryCommand.Clear -> confirmClear(spoken)
             is LibraryCommand.Watched -> watched(command.title, fromPill, spoken)
             LibraryCommand.ResumeLatest -> resumeLatest(null, fromPill, spoken)
+            is LibraryCommand.ResumeKind -> resumeLatest(
+                title = null,
+                fromPill = fromPill,
+                spoken = spoken,
+                kind = command.kind,
+                latestOnly = command.latestOnly,
+            )
             is LibraryCommand.ResumeTitle -> resumeLatest(command.title, fromPill, spoken)
             LibraryCommand.HistoryWeek -> week(spoken)
             is LibraryCommand.HistoryRemove -> removeHistory(command.title, fromPill, spoken)
@@ -299,9 +307,15 @@ internal class LibraryCenter(
         boardId = BOARD_CONFIRM
     }
 
-    private fun resumeLatest(title: String?, fromPill: Boolean, spoken: String) {
-        if (title != null) {
-            showResume(title, fromPill, spoken)
+    private fun resumeLatest(
+        title: String?,
+        fromPill: Boolean,
+        spoken: String,
+        kind: String? = null,
+        latestOnly: Boolean = false,
+    ) {
+        if (title != null || kind != null) {
+            showResume(title, fromPill, spoken, kind, latestOnly)
             return
         }
         val stamp = host.generation()
@@ -318,16 +332,28 @@ internal class LibraryCenter(
                         val hold = if (PlayerMessages.slow(hit.message)) 2_000L else 1_200L
                         say(fromPill, spoken, hit.message, hold)
                     }
-                    ResumeHit.Miss -> showResume(null, fromPill, spoken)
+                    ResumeHit.Miss -> showResume(null, fromPill, spoken, null, false)
                 }
             }
         }
     }
 
-    private fun showResume(title: String?, fromPill: Boolean, spoken: String) {
-        val choice = LibraryRules.resumeChoice(store.history(), System.currentTimeMillis(), title)
+    private fun showResume(
+        title: String?,
+        fromPill: Boolean,
+        spoken: String,
+        kind: String? = null,
+        latestOnly: Boolean = false,
+    ) {
+        val choice = LibraryRules.resumeChoice(
+            store.history(),
+            System.currentTimeMillis(),
+            title,
+            kind,
+            latestOnly,
+        )
         when (choice) {
-            ResumeChoice.None -> host.confirm(NOTHING, 2_000L)
+            ResumeChoice.None -> say(fromPill, spoken, NOTHING, 2_000L)
             is ResumeChoice.One -> resume(choice.entry, fromPill, spoken)
             is ResumeChoice.Many -> {
                 host.board(spoken, BOARD_RESUME, "Продолжить", LibraryCards.resumeRow(choice.entries))
@@ -370,24 +396,58 @@ internal class LibraryCenter(
 
     private fun openWatch(id: String) {
         val item = store.find(id) ?: return
-        if (LibraryLaunch.open(context, item)) {
-            store.clearFresh(id)
-            host.opened()
-        } else {
-            host.note("", "Не удалось открыть «${item.title}»")
+        jobs.execute {
+            val opened = try {
+                LibraryLaunch.open(context, item)
+            } catch (_: Exception) {
+                false
+            }
+            main.post {
+                if (opened) {
+                    store.clearFresh(id)
+                    host.opened()
+                } else {
+                    host.note("", "Не удалось открыть «${item.title}»")
+                }
+            }
         }
     }
 
     private fun resume(entry: HistoryEntry, fromPill: Boolean, spoken: String) {
-        val label = LibraryRules.resumeLabel(entry.title, entry.positionMs)
-        if (!LibraryLaunch.open(context, entry)) {
-            say(fromPill, spoken, "Не удалось открыть «${entry.title}»", 2_000L)
+        if (LibraryLaunch.needsLookup(entry)) {
+            lookupStandalone(entry, fromPill, spoken)
             return
         }
-        store.clearFresh(entry.id)
-        host.confirm(label, 0L)
         val token = ++resumeGen
         val stamp = host.generation()
+        jobs.execute {
+            val outcome = try {
+                LibraryLaunch.openEntry(context, entry)
+            } catch (_: Exception) {
+                OpenOutcome(false, entry.title)
+            }
+            main.post {
+                if (token != resumeGen || host.generation() != stamp) return@post
+                if (!outcome.opened) {
+                    say(fromPill, spoken, "Не удалось открыть «${entry.title}»", 2_000L)
+                    return@post
+                }
+                val shownTitle = LibraryRules.realTitle(outcome.title) ?: entry.title
+                if (!LibraryRules.exactTitle(shownTitle, entry.title)) {
+                    store.retitleHistory(entry.id, shownTitle, outcome.openUrl)
+                }
+                store.clearFresh(entry.id)
+                val presented = ResumePill.shown(
+                    LibraryRules.resumeLabel(shownTitle, entry.positionMs),
+                    host.generation(),
+                )
+                host.confirm(presented.text, presented.hideMs)
+                armResume(entry, token, host.generation())
+            }
+        }
+    }
+
+    private fun armResume(entry: HistoryEntry, token: Int, stamp: Int) {
         val deadline = SystemClock.elapsedRealtime() + LibraryRules.RESUME_WAIT_MS
         fun tick() {
             if (token != resumeGen || host.generation() != stamp) return
@@ -400,19 +460,49 @@ internal class LibraryCenter(
                 main.post {
                     if (token != resumeGen || host.generation() != stamp) return@post
                     val playing = body != null && body.ok && body.state == "playing" && samePackage(entry, body.packageName)
+                    val waiting = SystemClock.elapsedRealtime() < deadline
                     if (playing) {
                         val target = LibraryRules.seekTo(entry.positionMs, body.positionMs ?: 0L)
                         if (target != null) jobs.execute { player.seekAbsolute(target) }
-                        host.hold(1_200L)
-                    } else if (SystemClock.elapsedRealtime() < deadline) {
+                    } else if (waiting) {
+                        host.hold(ResumePill.nextHold(playing = false, waiting = true))
                         main.postDelayed({ tick() }, 1_000L)
-                    } else {
-                        host.hold(1_200L)
+                        return@post
                     }
+                    host.hold(ResumePill.nextHold(playing = playing, waiting = false))
                 }
             }
         }
         main.postDelayed({ tick() }, 1_000L)
+    }
+
+    private fun lookupStandalone(entry: HistoryEntry, fromPill: Boolean, spoken: String) {
+        val title = LibraryRules.cleanTorrentTitle(entry.title).ifBlank { entry.title.trim() }
+        if (title.isBlank()) {
+            say(fromPill, spoken, "Не нашёл фильм", 2_000L)
+            return
+        }
+        host.beginSearch("Ищу «$title»")
+        val stamp = host.generation()
+        val library = LibraryContext.build(store.items(), store.history())
+        jobs.execute {
+            val cards = try {
+                provider.lookupCards(title, library)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            main.post {
+                if (host.generation() != stamp) return@post
+                val card = cards.firstOrNull { it.title.isNotBlank() }
+                if (card != null && ContentOpener.open(context, card)) {
+                    store.clearFresh(entry.id)
+                    val shown = card.title.ifBlank { title }
+                    host.confirm(LibraryRules.resumeLabel(shown, entry.positionMs), 1_200L)
+                } else {
+                    say(fromPill, spoken, "Не нашёл «$title»", 2_000L)
+                }
+            }
+        }
     }
 
     private fun samePackage(entry: HistoryEntry, packageName: String?): Boolean {

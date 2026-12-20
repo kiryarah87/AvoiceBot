@@ -56,6 +56,7 @@ internal object AppCommands {
     private const val PREFIX_LIMIT = 3
     private const val FORM_CAP = 12
 
+    private val delegatedResume = Regex("""^(?:продолж\p{L}*|досмотр\p{L}*)(?:\s|$)""")
     private val verbs = listOf(
         listOf("перейди", "в"),
         listOf("зайди", "в"),
@@ -79,6 +80,9 @@ internal object AppCommands {
     fun decide(utterance: String, apps: List<KnownApp>, rules: List<AliasRule>): CommandDecision {
         val original = utterance.trim().replace(Regex("\\s+"), " ")
         if (original.isEmpty()) return CommandDecision.Forward(original, "empty")
+        if (delegatedResume.containsMatchIn(original.lowercase())) {
+            return CommandDecision.Forward(original, "resume-bridge")
+        }
         val tokens = tokenize(original)
         parseDirected(original, tokens, apps, rules)?.let { return it }
         parseOpen(original, tokens, apps, rules)?.let { return it }

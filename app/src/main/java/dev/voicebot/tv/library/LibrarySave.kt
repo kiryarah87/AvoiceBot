@@ -14,7 +14,7 @@ internal object LibrarySave {
     }
 
     fun from(card: ResultCard, fallback: String = ""): WatchItem {
-        val url = card.openUrl?.takeIf { it.isNotBlank() && !it.startsWith("library://") }
+        val url = LibraryRules.playableUrl(card.openUrl)
         val pkg = AppSources.packageName(card)
         val type = card.type.lowercase()
         val kind = when {

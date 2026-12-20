@@ -88,7 +88,7 @@ internal class PlayerControl(
         if (command is PlayerCommand.Remaining || command is PlayerCommand.Elapsed) {
             return statusText(command, body.positionMs, body.durationMs, body.state)
         }
-        return PlayerCommands.label(command)
+        return PlayerMessages.success(command, body)
     }
 
     private fun statusText(command: PlayerCommand, positionMs: Long?, durationMs: Long?, state: String?): String {
@@ -232,9 +232,11 @@ internal class PlayerControl(
         val status = fetch("action=status") ?: return
         if (!status.ok) return
         if (status.state != "playing" && status.state != "paused") return
+        val url = LibraryRules.playableUrl(status.url)
+            ?: LibraryRules.youtubeWatch(status.videoId).takeIf { LibraryRules.isSmartTube(status.packageName) }
         closed = ClosedPlay(
             packageName = status.packageName,
-            url = status.url,
+            url = url,
             positionMs = status.positionMs ?: 0L,
             title = status.title,
             at = System.currentTimeMillis(),

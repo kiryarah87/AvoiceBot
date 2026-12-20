@@ -39,6 +39,7 @@ class AppCommandTest {
         assertPackage("Открой кинопоиске", "com.kinopoisk.tv")
         assertPackage("Включи ютуб", "org.smarttube.stable")
         assertPackage("перейди в настройки", "com.android.tv.settings")
+        assertPackage("Открой настройки", "com.android.tv.settings")
         assertPackage("Открой плеер", "org.videolan.vlc")
         assertPackage("Запусти лмд", "com.lmd.app")
         assertPackage("Открой вк видео", "com.vk.tv")
@@ -137,6 +138,25 @@ class AppCommandTest {
         assertEquals("Матрица 1999", dated.rawTitle)
         assertEquals("матрица", dated.normalizedTitle)
         assertEquals("Матрица 1999", dated.bridgeText)
+    }
+
+    @Test
+    fun resumePhrasesStayOnTheBridge() {
+        val phrases = listOf(
+            "продолжить фильм",
+            "продолжи фильм",
+            "продолжить видео на ютуб",
+            "досмотри голодные игры",
+        )
+        phrases.forEach { phrase ->
+            val decision = AppCommands.decide(phrase, apps, rules)
+            assertTrue(phrase, decision is CommandDecision.Forward)
+            val forward = decision as CommandDecision.Forward
+            assertEquals(phrase, forward.text)
+            assertEquals("resume-bridge", forward.reason)
+        }
+        assertTrue(AppCommands.decide("Включи ютуб", apps, rules) is CommandDecision.Launch)
+        assertTrue(AppCommands.decide("Открой Матрицу в Зоне", apps, rules) is CommandDecision.InApp)
     }
 
     @Test

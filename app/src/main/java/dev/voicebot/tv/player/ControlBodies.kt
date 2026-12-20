@@ -13,7 +13,11 @@ internal data class ControlBody(
     val title: String? = null,
     val reason: String? = null,
     val url: String? = null,
+    val videoId: String? = null,
     val approx: Boolean = false,
+    val capped: Boolean = false,
+    val actualDeltaMs: Long? = null,
+    val requestedDeltaMs: Long? = null,
 )
 
 internal object ControlBodies {
@@ -38,7 +42,11 @@ internal object ControlBodies {
                 ?: (map["open_url"] as? String)
                 ?: (map["history_url"] as? String)
                 ?: (map["watch_url"] as? String),
+            videoId = (map["video_id"] as? String) ?: (map["videoId"] as? String),
             approx = map["approx"] == true,
+            capped = map["capped"] == true,
+            actualDeltaMs = longValue(map["actual_delta_ms"]),
+            requestedDeltaMs = longValue(map["requested_delta_ms"]),
         )
     }
 

@@ -46,6 +46,12 @@
                 android:textSize="15sp" />
 
             <TextView
+                android:id="@+id/help_button"
+                style="@style/VoiceBotButton"
+                android:layout_marginTop="18dp"
+                android:text="@string/help_commands" />
+
+            <TextView
                 style="@style/SectionLabel"
                 android:layout_marginTop="28dp"
                 android:text="@string/section_transport" />

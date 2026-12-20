@@ -130,6 +130,31 @@ class ProtocolTest {
         assertTrue(reply.text!!.contains("voiceBot"))
     }
 
+    @Test
+    fun resumeCardKeepsSourcePackageAndOpenUrl() {
+        val samples = listOf(
+            "mobi.zona" to "https://mobi.zona/movie/5927239",
+            "org.smarttube.stable" to "https://www.youtube.com/watch?v=abcdefghijk",
+            "ru.yourok.num" to "intent://play#Intent;package=ru.yourok.num;end",
+            "com.seena.app" to "seena://play/12",
+            "ru.astroapps.hdrezka" to "https://example.com/hdrezka/1",
+            "net.gtvbox.videoplayer" to "intent://file#Intent;package=net.gtvbox.videoplayer;end",
+            "com.lazycatsoftware.lmd" to "https://example.com/lmd/1",
+        )
+        samples.forEach { (pkg, url) ->
+            val reply = ServerReply(
+                id = "1",
+                status = "done",
+                cards = listOf(
+                    ResultCard(type = "film", title = "Фильм", openUrl = url, sourcePackage = pkg),
+                ),
+            )
+            val parsed = Protocol.parseReply(Protocol.encodeReply(reply))
+            assertEquals(pkg, parsed.cards.single().sourcePackage)
+            assertEquals(url, parsed.cards.single().openUrl)
+        }
+    }
+
     private fun sampleFile(): File {
         val candidates = listOf(
             File("src/main/assets/sample-reply.json"),

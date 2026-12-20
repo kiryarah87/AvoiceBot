@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.2.11 (versionCode 23)
+
+- «Продолжи фильм», «продолжить видео на ютуб» and «досмотри …» are no longer answered on the device. They go to the helper, which returns a card. «Продолжи» and «продолжить» still unpause when the video is paused. Watchlist and history commands stay on the device.
+- A Zona movie link `https://mobi.zona/movie/<id>` opens with `ACTION_VIEW` in `mobi.zona`. A saved Zona row with no link first asks `GET /zona/resolve?title=` (1.5 second timeout) and opens the returned movie page the same way. That page is not opened with `ACTION_SEARCH`.
+- A resume card keeps `sourcePackage` and `openUrl`. Opening it starts that app directly: Zona, SmartTube, Num, Seena, HDRezka, GTV VideoPlayer and LazyMedia. `intent:` and `seena:` links do not show a chooser.
+- Debug signing certificate is unchanged (SHA-256 `634dbc2e8f8bc602c91d00a30da3052630665fd3ab4b7050c447bb047690fe8a`). Release signing certificate is unchanged (SHA-256 `8157b2925f18190d8cbcde80a239daa63d04020e19dfb5a8c71d1faf8bd2309c`). The release APK does not replace a debug install.
+
+## 1.2.10 (versionCode 22)
+
+- «▶ Продолжаю …» hides on its own. Resume confirms the pill for 1.8 seconds, and the playback watcher reads the pill generation after that confirmation, so a later hold can still run. While the player is starting, the hide timer stays armed.
+- A SmartTube status of `title: "OK"` with a new `video_id` no longer copies the previous video's title onto that id. The real title comes from `GET /history/resolve?video_id=<id>`. Resume uses that title in the pill and writes it onto the same history row.
+- A seek the helper caps (`capped: true`) shows the distance that ran, for example «⏩ +17 мин (лимит)», instead of the requested «⏩ +1 ч».
+- Listen timeouts are unchanged: 28 s maximum, 2.8 s complete silence, 2.2 s possibly-complete silence, 1.5 s minimum utterance, 1.5 s result grace.
+- Debug signing certificate is unchanged (SHA-256 `634dbc2e8f8bc602c91d00a30da3052630665fd3ab4b7050c447bb047690fe8a`). Release signing certificate is unchanged (SHA-256 `8157b2925f18190d8cbcde80a239daa63d04020e19dfb5a8c71d1faf8bd2309c`). The release APK does not replace a debug install.
+
+## 1.2.9 (versionCode 21)
+
+- «Продолжи последний ролик» no longer opens a SmartTube search intent. `intent:` URIs with `action.SEARCH` or `SearchableActivity` are not stored as `openUrl`. A SmartTube row without a `youtube.com/watch` or `youtu.be` link asks VbSearch `GET /history/resolve` (2 second timeout) for an 11-character `video_id`, saves `https://www.youtube.com/watch?v=<id>`, and opens it in `org.smarttube.stable` with `ACTION_VIEW`. If that lookup misses, the row is not launched and the screen does not say «Продолжаю». A playing SmartTube status that includes `video_id` stores the watch URL immediately.
+- A spoken command is no longer cut off at 6 seconds. The recognizer waits 2.8 seconds of silence (2.2 seconds for a possible end) and the listen cap is 28 seconds. The 1.5 second result grace, the remote-mic order, and offline preference are unchanged.
+- Debug signing certificate is unchanged (SHA-256 `634dbc2e8f8bc602c91d00a30da3052630665fd3ab4b7050c447bb047690fe8a`). Release signing certificate is unchanged (SHA-256 `8157b2925f18190d8cbcde80a239daa63d04020e19dfb5a8c71d1faf8bd2309c`). The release APK does not replace a debug install.
+
+## 1.2.8 (versionCode 20)
+
+- «Открой настройки бота», «настройки voiceBot» and «перейди в настройки бота» open voiceBot settings. «Открой справку», «какие есть команды», «покажи команды» and «помощь» open the command help. «Открой настройки» and «перейди в настройки» still open Android TV system settings.
+- Debug signing certificate is unchanged (SHA-256 `634dbc2e8f8bc602c91d00a30da3052630665fd3ab4b7050c447bb047690fe8a`). Release signing certificate is unchanged (SHA-256 `8157b2925f18190d8cbcde80a239daa63d04020e19dfb5a8c71d1faf8bd2309c`). The release APK does not replace a debug install.
+
+## 1.2.7 (versionCode 19)
+
+- «Продолжи последний фильм», «досмотри последний фильм» and «включи последний сериал» open the newest film or series and do not show a picker. «Продолжи фильм», «продолжи сериал» and «досмотри сериал» still offer a row when several are open. «Продолжи последний ролик в ютубе», «продолжи последнее видео» and «досмотри ролик» do the same for YouTube. «Продолжи последнее» stays the generic resume. «Включи ютуб» and «открой ютуб» still launch the app. Total Commander is not a resume candidate. If nothing matches, the screen says «Нечего продолжать».
+- A history row from a standalone player (GTV VideoPlayer, UPlayer, VLC, MX Player, mpv, Just Player, Nova) with no open URL is not launched empty. Tracker tags are stripped from the title, the bridge is asked for that film, and the matched card is opened. If nothing matches, the screen says «Не нашёл «…»».
+- Settings opens «Справка по командам»: player, resume, watchlist, history, new episodes, sleep and power, apps, search, YouTube, and chat.
+- Debug signing certificate is unchanged (SHA-256 `634dbc2e8f8bc602c91d00a30da3052630665fd3ab4b7050c447bb047690fe8a`). Release signing certificate is unchanged (SHA-256 `8157b2925f18190d8cbcde80a239daa63d04020e19dfb5a8c71d1faf8bd2309c`). The release APK does not replace a debug install.
+
 ## 1.2.6 (versionCode 18)
 
 - A paced seek is given 18 seconds to answer `GET /control?action=seek`. UPlayer and SmartTube take about 2 seconds for ±2 minutes and about 8 seconds for ±10 minutes, and the old 1.5 second read timeout reported «Не удалось управлять плеером» after the seek had already landed. Status, pause, and volume keep a 5 second read timeout. The connect timeout is 4 seconds.
